@@ -12,7 +12,7 @@ Parsec 官方只提供 Linux *客户端*，没有 Linux *被控端*：你可以*
 
 ## 测试环境
 
-只在下面这一套环境上验证过，其余情况都请视为未验证：
+最初的桌面和输入测试使用了以下环境。
 
 | | |
 |---|---|
@@ -26,8 +26,21 @@ Parsec 官方只提供 Linux *客户端*，没有 Linux *被控端*：你可以*
 | 客户端 | Windows 10 上的官方 Parsec 客户端，1920×1080 |
 | Parsec 引擎版本 | `150-105c` |
 
-代码里没有任何依赖 X11 的地方，但也从没在 X11 上**跑过**。Arch、其他发行版、以及非 GNOME 的
-Wayland 合成器理论上都能用：抓屏只需要 ScreenCast portal，输入只需要 `/dev/uinput`。未验证。
+另在 Jetson Orin Nano（Ubuntu 22.04，X11，Python 3.10）上通过互联网将 1080p H.264
+视频发送到 Windows Parsec 客户端，并在独立的 X 显示器中测试了鼠标、滚轮和键盘。
+
+## 自动检测桌面环境
+
+使用图形桌面的登录用户运行 `./p4l start`。启动器会自动检测可用方法。通过 SSH 启动时，
+会从该用户的 systemd 会话读取显示设置。运行 `./p4l doctor` 可在不登录 Parsec 的情况下
+检查可用性。检测会丢弃 X11 测试帧，并在支持时临时创建和关闭 uinput 设备，不会发送按键。
+
+在 X11 下，抓屏优先使用 ximagesrc，失败后再尝试 PipeWire portal。输入优先使用 XTest，
+其次为 uinput。Wayland 下使用 PipeWire portal 和 uinput，避免把 Xwayland 当成完整桌面。
+portal 可能需要在本机确认共享。没有可用输入方法时只能观看。只有主机所有者可以控制输入。
+
+可用 `--source x11`、`--source pipewire`、`--input-backend xtest` 或
+`--input-backend uinput` 指定方法，使用 `--no-input` 禁用输入。
 
 ## 已经实现
 
@@ -78,7 +91,7 @@ Wayland 合成器理论上都能用：抓屏只需要 ScreenCast portal，输入
 | `parsec4linux/audio.py` | 15 字节的音频消息头 |
 | `tools/kessel_probe.py` | 被控端主程序：信令、ICE、BUD、发送视频 |
 | `tools/capture_h264.py` | 抓屏 + 编码（PipeWire portal 或测试图案） |
-| `tools/inject_input.py` | 通过 `/dev/uinput` 把输入注入桌面 |
+| `tools/inject_input.py` | 通过 XTest 或 `/dev/uinput` 把输入注入桌面 |
 | `tools/capture_audio.py` | 桌面声音 → Opus |
 | `tools/display_mode.py` | 切换并恢复桌面分辨率（GNOME） |
 | `tools/parsec_client.py` | 一个客户端，连到真实被控端并解密它的流量 |
@@ -101,10 +114,10 @@ Wayland 合成器理论上都能用：抓屏只需要 ScreenCast portal，输入
 
 - 一个 **Parsec 账号**，被控端要登录 Parsec 自己的服务器才能被列出来
 - 你**连出去**的那台机器上装有普通的 **Parsec 客户端**
-- Python 3.12+、`websockets`、`cryptography`
+- Python 3.10+、`websockets>=14`、`cryptography`、系统的 `python3-gi` 和 `gir1.2-gstreamer-1.0`
 - `gstreamer1.0-plugins-{base,good,bad,ugly}`，提供 `x264enc`、`h264parse`、`opusenc`
   和 `pulsesrc`
-- 输入功能需要 `/dev/uinput` 的写权限：
+- 仅 uinput 方式需要 `/dev/uinput` 的写权限：
   ```sh
   sudo setfacl -m u:$USER:rw /dev/uinput          # 重启前有效
   # 永久生效：

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inject Parsec client input into the Linux desktop via /dev/uinput.
+"""Inject Parsec client input via XTest or /dev/uinput.
 
 Runs as a child process of the host and reads one JSON object per line from stdin,
 mirroring how `capture_h264.py` is a child on the output side. Keeping it separate
@@ -23,7 +23,7 @@ the desktop is resized and needs no resolution negotiation. This is the same sha
 as VMware's own guest pointer, which is why it works under Wayland where XTEST does
 not.
 
-Needs write access to /dev/uinput:
+The uinput backend needs write access to /dev/uinput:
     sudo setfacl -m u:$USER:rw /dev/uinput        # until reboot
 or a udev rule for something permanent -- see README.
 """
@@ -38,6 +38,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from parsec4linux import input as pinput  # noqa: E402
+from xtest_input import XTest  # noqa: E402
 
 # linux/uinput.h
 UI_DEV_CREATE = 0x5501
@@ -83,7 +84,7 @@ class UinputDevice:
                 "  grant it with:  sudo setfacl -m u:$USER:rw /dev/uinput\n"
                 "  or install the udev rule described in the README.")
         except FileNotFoundError:
-            raise SystemExit("inject: /dev/uinput missing -- modprobe uinput")
+            raise SystemExit("/dev/uinput is missing")
 
         if keys:
             fcntl.ioctl(self.fd, UI_SET_EVBIT, EV_KEY)
@@ -147,8 +148,12 @@ class InputSink:
                 keys=pinput.ALL_LINUX_BUTTONS,
                 rels=(REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES),
                 abs_axes=((ABS_X, 0, w - 1), (ABS_Y, 0, h - 1)))
-        self.keyboard = UinputDevice("parsec4linux keyboard",
-                                     keys=pinput.ALL_LINUX_KEYS)
+        try:
+            self.keyboard = UinputDevice("parsec4linux keyboard",
+                                         keys=pinput.ALL_LINUX_KEYS)
+        except (OSError, SystemExit):
+            self.pointer.close()
+            raise
         self.unmapped: set[int] = set()
         self._wheel_acc = [0, 0]  # partial notches, [horizontal, vertical]
 
@@ -254,6 +259,16 @@ class InputSink:
         self.keyboard.close()
 
 
+class XTestSink(XTest, InputSink):
+    """Reuse the same event dispatch and client-space updates as uinput."""
+
+
+def open_sink(name, space, relative=False, desktop=None):
+    if name == "xtest":
+        return XTestSink(space)
+    return InputSink(space, relative=relative, desktop=desktop)
+
+
 def parse_space(s: str) -> tuple[int, int]:
     w, h = s.lower().split("x")
     return int(w), int(h)
@@ -261,6 +276,8 @@ def parse_space(s: str) -> tuple[int, int]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", action="append", choices=("xtest", "uinput"),
+                   help="backend in priority order; repeat to allow fallback")
     p.add_argument("--client-space", type=parse_space,
                    default=pinput.CLIENT_SPACE_DEFAULT,
                    help="coordinate space of absolute motion. Only the value used "
@@ -280,12 +297,20 @@ def main() -> None:
                    help="create the devices, draw a small square, exit")
     args = p.parse_args()
 
-    sink = InputSink(args.client_space, relative=args.relative,
-                     desktop=args.desktop)
+    for name in args.backend or ["uinput"]:
+        try:
+            sink = open_sink(name, args.client_space, args.relative, args.desktop)
+            break
+        except (OSError, AttributeError, SystemExit) as exc:
+            print(f"inject: {name} unavailable: {exc}", file=sys.stderr)
+    else:
+        raise SystemExit("inject: no usable input backend; session is view-only")
     w, h = args.client_space
     dsc = f" -> desktop {args.desktop[0]}x{args.desktop[1]}" if args.desktop else \
           " (no --desktop: compositor decides the mapping)"
-    print(f"inject: devices up, client space {w}x{h}{dsc}"
+    if name == "xtest":
+        dsc = f" -> X display {sink.size[0]}x{sink.size[1]}"
+    print(f"inject: {name} ready, client space {w}x{h}{dsc}"
           f"{' (relative mode)' if args.relative else ''}",
           file=sys.stderr, flush=True)
 
@@ -310,7 +335,7 @@ def main() -> None:
             try:
                 sink.handle(json.loads(line))
             except Exception as e:
-                print(f"inject: bad event {line[:80]!r}: {e}", file=sys.stderr,
+                print(f"inject: bad event: {e}", file=sys.stderr,
                       flush=True)
                 continue
             n += 1

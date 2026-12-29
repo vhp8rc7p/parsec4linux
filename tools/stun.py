@@ -15,6 +15,11 @@ MAGIC = 0x2112A442
 BINDING_REQUEST = 0x0001
 BINDING_SUCCESS = 0x0101
 
+# The server Parsec's own host asks for its public address (the DLL's strings; its log
+# shows "STUN reply from ...:3478" at every connection).
+SERVER = ("stun.parsec.app", 3478)
+
+MAPPED_ADDRESS = 0x0001
 USERNAME = 0x0006
 MESSAGE_INTEGRITY = 0x0008
 XOR_MAPPED_ADDRESS = 0x0020
@@ -84,6 +89,31 @@ def build(mtype, txid, attrs, key):
     return hdr + body
 
 
+def server_request():
+    """A bare Binding Request for a public STUN server: (txid, bytes). The answer's
+    mapped address is how this socket looks from the internet (our NAT's mapping)."""
+    txid = os.urandom(12)
+    return txid, struct.pack("!HHI", BINDING_REQUEST, 0, MAGIC) + txid
+
+
+def mapped_address(attrs, txid):
+    """(ip, port) from a Binding Success's XOR-MAPPED-ADDRESS (or legacy MAPPED-ADDRESS)."""
+    v = attrs.get(XOR_MAPPED_ADDRESS)
+    if v and len(v) >= 8:
+        family, xport = struct.unpack_from("!xBH", v, 0)
+        port = xport ^ (MAGIC >> 16)
+        if family == 1:
+            return str(ipaddress.IPv4Address(struct.unpack_from("!I", v, 4)[0] ^ MAGIC)), port
+        mask = struct.pack("!I", MAGIC) + txid
+        return str(ipaddress.IPv6Address(bytes(a ^ b for a, b in zip(v[4:20], mask)))), port
+    v = attrs.get(MAPPED_ADDRESS)
+    if v and len(v) >= 8:
+        family, port = struct.unpack_from("!xBH", v, 0)
+        raw = v[4:8] if family == 1 else v[4:20]
+        return str(ipaddress.ip_address(raw)), port
+    return None
+
+
 def success_response(txid, src_ip, src_port, local_pwd):
     """Binding Success for a check we received; integrity keyed with our own ice_pwd."""
     return build(BINDING_SUCCESS, txid, [(XOR_MAPPED_ADDRESS, _xor_address(src_ip, src_port, txid))],
@@ -106,3 +136,14 @@ def binding_request(local_ufrag, remote_ufrag, remote_pwd, tie_breaker,
     if use_candidate:
         attrs.append((USE_CANDIDATE, b""))
     return txid, build(BINDING_REQUEST, txid, attrs, remote_pwd)
+
+
+if __name__ == "__main__":
+    # Round trip: the success we build for a check decodes back to the address it names.
+    for ip in ("203.0.113.7", "2001:db8::42"):
+        tx = os.urandom(12)
+        _, _, a = parse(success_response(tx, ip, 40123, "pwd"))
+        assert mapped_address(a, tx) == (ip, 40123), mapped_address(a, tx)
+    tx, req = server_request()
+    assert is_stun(req) and parse(req)[:2] == (BINDING_REQUEST, tx) and len(req) == 20
+    print("stun.py self-test OK (server request, XOR-MAPPED-ADDRESS v4/v6 round trip)")

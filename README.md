@@ -13,7 +13,7 @@ Linux desktop, and drives its mouse and keyboard.
 
 ## Tested on
 
-Exactly one configuration, so treat everything else as unverified:
+The original full desktop and input test used this configuration.
 
 | | |
 |---|---|
@@ -27,9 +27,32 @@ Exactly one configuration, so treat everything else as unverified:
 | client | stock Parsec client on Windows 10, 1920×1080 |
 | Parsec engine | `150-105c` |
 
-Nothing here is X11-specific, but nothing here has been *run* on X11 either. Arch, other
-distros, and non-GNOME Wayland compositors should work in principle: capture only needs
-a ScreenCast portal and input only needs `/dev/uinput`. Untested.
+An additional test on a Jetson Orin Nano (Ubuntu 22.04, X11, Python 3.10) sent
+1080p H.264 to a Windows Parsec client over the internet. Mouse, wheel and keyboard
+events were tested separately on an isolated X display on the Jetson.
+
+## Automatic desktop selection
+
+Run `./p4l start` as the user signed into the graphical desktop. The launcher
+probes the desktop before login. From SSH it checks the same user's systemd
+session for display settings. Run `./p4l doctor` to see the result without
+hosting or signing in. It discards the X11 test frame and briefly creates and
+closes uinput devices if available. It sends no test keystrokes.
+
+| Session | Capture in priority order | Input in priority order |
+| --- | --- | --- |
+| X11 | GStreamer ximagesrc, then PipeWire portal | XTest, then uinput |
+| Wayland | PipeWire portal | uinput |
+
+The portal may require local screen-sharing approval. The probe only checks
+whether the portal offers monitor capture. Wayland sessions avoid Xwayland
+for whole-desktop capture and control. If neither input method works, the
+host starts in view-only mode. Input requires an owner connection.
+
+Use `./p4l start --source x11 --input-backend xtest` to pin the methods.
+Other choices are `--source pipewire`, `--input-backend uinput` and `--no-input`.
+For X11 install `gstreamer1.0-x`, `x11-xserver-utils`, `libx11-6` and `libxtst6`.
+For Wayland install the desktop's ScreenCast portal backend and `gstreamer1.0-pipewire`.
 
 ## What works
 
@@ -89,7 +112,7 @@ a ScreenCast portal and input only needs `/dev/uinput`. Untested.
 | `parsec4linux/audio.py` | the 15-byte audio header |
 | `tools/kessel_probe.py` | the host: signaling, ICE, BUD, video send |
 | `tools/capture_h264.py` | capture + encode (PipeWire portal or a test pattern) |
-| `tools/inject_input.py` | injects input into the desktop via `/dev/uinput` |
+| `tools/inject_input.py` | injects input via XTest or `/dev/uinput` |
 | `tools/capture_audio.py` | desktop audio → Opus |
 | `tools/display_mode.py` | switches and restores the desktop resolution (GNOME) |
 | `tools/parsec_client.py` | a client that connects to a real host and decrypts it |
@@ -113,10 +136,11 @@ never loads any Parsec code — it speaks the protocol over the network. What yo
 
 - a **Parsec account**, since the host signs in to Parsec's own servers to be listed
 - the normal **Parsec client** on whatever machine you connect *from*
-- Python 3.12+, `websockets`, `cryptography`
+- Python 3.10+, `websockets>=14`, `cryptography`, system `python3-gi` and
+  `gir1.2-gstreamer-1.0`. Timed low-level probes also need `async-timeout` on Python 3.10.
 - `gstreamer1.0-plugins-{base,good,bad,ugly}` for `x264enc`, `h264parse`, `opusenc`
   and `pulsesrc`
-- for input, write access to `/dev/uinput`:
+- Only the uinput backend needs write access to `/dev/uinput`.
   ```sh
   sudo setfacl -m u:$USER:rw /dev/uinput          # until reboot
   # permanent:
@@ -124,6 +148,8 @@ never loads any Parsec code — it speaks the protocol over the network. What yo
     | sudo tee /etc/udev/rules.d/99-parsec4linux-uinput.rules
   sudo usermod -aG input $USER                     # then log out and back in
   ```
+
+For manual protocol testing, the following low-level commands bypass automatic selection.
 
 ```sh
 # credentials: ~/.config/parsec4linux/creds.json  {"email": "...", "password": "..."}

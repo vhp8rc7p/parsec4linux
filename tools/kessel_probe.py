@@ -11,6 +11,7 @@ Usage:
 import argparse
 import asyncio
 import collections
+import contextlib
 import json
 import os
 import platform
@@ -61,6 +62,7 @@ VIDEO_FLAGS_KEY = 0x21
 VIDEO_FLAGS_FIRST = 0x61
 VIDEO_FLAGS = 0x10
 CAPTURE_CMD = None
+CAPTURE_FALLBACK = None
 INJECT_CMD = None
 # tools/display_mode.py, to honour the resolution a client asks for. None = log only.
 RESOLUTION_CMD = None
@@ -102,6 +104,13 @@ SESSION = os.path.join(CFG, "session.json")
 DEVICE = os.path.join(CFG, "device_id")
 RAW_LOG = os.path.join(CFG, "ws_raw.log")
 UDP_LOG = os.path.join(CFG, "udp_raw.log")
+# The two raw logs above hold every packet plus the session keys that decrypt them.
+# Essential while reversing the protocol, but they grow without bound (tens of MB per
+# session) and are sensitive, so the everyday launcher (p4l) turns them off.
+DEBUG_LOGS = True
+# kessel `close` reasons meaning the saved session is no good: log in again.
+SESSION_REASONS = {"INVALID_SESSION", "TFA_REQUIRED", "USER_UNCONFIRMED"}
+CLOSE_REASON = None
 
 SECRET_KEYS = {"session_id", "password", "token", "secret", "host_secret", "id"}
 
@@ -155,44 +164,80 @@ def find_key(obj, key):
     return None
 
 
-def cmd_auth(args):
-    creds = json.load(open(CREDS))
+def login(email, password, tfa=None, plat="linux"):
+    """POST /v2/auth. Returns (http_status, parsed body or raw bytes); saves the session
+    on success. The password is only sent, never stored."""
     body = {
-        "email": creds["email"],
-        "password": creds["password"],
+        "email": email,
+        "password": password,
         "session_scopes": ["ws.host", "ws.client", "api.writer"],
     }
-    if args.tfa:
-        body["tfa"] = args.tfa
+    if tfa:
+        body["tfa"] = tfa
     req = urllib.request.Request(API + "/v2/auth", data=json.dumps(body).encode(),
-                                 headers=headers(args.platform), method="POST")
+                                 headers=headers(plat), method="POST")
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
-    print("HTTP", status)
     try:
         resp = json.loads(raw)
     except ValueError:
-        print(raw[:500])
+        return status, raw
+    if status in (200, 201):
+        save_private(SESSION, json.dumps(resp))
+    return status, resp
+
+
+def session_id():
+    try:
+        resp = json.load(open(SESSION))
+    except (OSError, ValueError):
+        return None
+    return find_key(resp, "session_id") or find_key(resp, "id")
+
+
+def get_hosts(plat="linux"):
+    """GET /v2/hosts with the saved session: (http_status, raw body)."""
+    req = urllib.request.Request(API + "/v2/hosts?mode=desktop",
+                                 headers=headers(plat, session_id()))
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def session_valid(plat="linux"):
+    """True / False from the server; None when it could not be asked (offline)."""
+    if not session_id():
+        return False
+    try:
+        status, _ = get_hosts(plat)
+    except (urllib.error.URLError, OSError):
+        return None
+    if status in (401, 403):
+        return False
+    return status == 200 or None
+
+
+def cmd_auth(args):
+    creds = json.load(open(CREDS))
+    status, resp = login(creds["email"], creds["password"], args.tfa, args.platform)
+    print("HTTP", status)
+    if isinstance(resp, bytes):
+        print(resp[:500])
         return 1
     print(json.dumps(redact(resp), indent=2))
     if status == 200 or status == 201:
-        save_private(SESSION, json.dumps(resp))
         print("session saved to", SESSION)
         return 0
     return 1
 
 
 def cmd_hosts(args):
-    sid = find_key(json.load(open(SESSION)), "session_id")
-    req = urllib.request.Request(API + "/v2/hosts?mode=desktop", headers=headers(args.platform, sid))
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            status, raw = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        status, raw = e.code, e.read()
+    status, raw = get_hosts(args.platform)
     print("HTTP", status)
     try:
         print(json.dumps(redact(json.loads(raw)), indent=2))
@@ -300,7 +345,7 @@ class UdpLogger(asyncio.DatagramProtocol):
         self.retx_total = 0
         self.dropped = 0
         self._t0 = None
-        self.inject = None           # uinput child process
+        self.inject = None           # input child process
         self.input_seen = {}
         self.input_inferred = set()
         self.motion_extent = [1 << 30, -(1 << 30), 1 << 30, -(1 << 30)]
@@ -321,6 +366,97 @@ class UdpLogger(asyncio.DatagramProtocol):
         self._capture_restart = False
         self.res_applied = False     # we changed the desktop mode and owe a restore
         self.res_requested = NO_CONFIG  # (w, h), None = keep, or none yet
+        # NAT traversal (see _stun_loop / add_candidate)
+        self.public = {}             # STUN server -> (observed endpoint, monotonic time)
+        self.peer_mapping = None     # most recent authenticated observation on this socket
+        self.public_ready = asyncio.Event()
+        self._stun_tx = {}           # transaction -> expected STUN server
+        self.punch_tasks = {}        # client candidate (ip, port) -> task checking it
+        self.verified = set()        # client candidates that answered / reached us
+        self.stun_task = asyncio.get_running_loop().create_task(self._stun_loop())
+
+    def public_endpoints(self):
+        # Distinct gateways can translate this socket differently by destination.
+        # Prefer the mapping seen by the most servers and expire stale observations.
+        from collections import Counter
+        now = time.monotonic()
+        counts = Counter(ep for ep, seen in self.public.values() if now - seen < 55)
+        return [ep for ep, _ in counts.most_common()]
+
+    async def _stun_loop(self):
+        """Learn our public address -- the STUN-reflexive candidate a client on another
+        network needs -- from the same socket BUD uses, and keep it fresh. Asking again
+        every 25 s also keeps this port's NAT mapping alive while the host sits idle,
+        so the address handed to the next client is still the right one."""
+        loop = asyncio.get_running_loop()
+        warned = False
+        while True:
+            got = False
+            try:
+                infos = await loop.getaddrinfo(*stun.SERVER, family=socket.AF_INET,
+                                               type=socket.SOCK_DGRAM)
+                servers = list(dict.fromkeys(info[4] for info in infos))[:3]
+                self.public = {s: v for s, v in self.public.items() if s in servers}
+                for _ in range(3):
+                    self._stun_tx.clear()
+                    for server in servers:
+                        tx, req = stun.server_request()
+                        self._stun_tx[tx] = server
+                        self.transport.sendto(req, server)
+                    await asyncio.sleep(1.0)
+                    if len(self._stun_tx) < len(servers):
+                        got = True
+                        self.public_ready.set()
+                        break
+            except OSError as e:
+                print(f"STUN: {e}")
+            if not got and not warned:
+                print("STUN: no answer from", stun.SERVER[0], "- clients outside this LAN "
+                      "won't find us until it answers")
+                warned = True
+            await asyncio.sleep(25 if got else 10)
+
+    def add_candidate(self, ip, port):
+        """Start connectivity checks towards an address the client advertised."""
+        if ":" in ip:
+            # Parsec sometimes signals IPv4 endpoints as IPv4-mapped IPv6.
+            from ipaddress import IPv6Address
+            try:
+                mapped = IPv6Address(ip).ipv4_mapped
+            except ValueError:
+                return
+            if mapped is None:
+                return  # the BUD socket is IPv4-only
+            ip = str(mapped)
+        addr = (ip, port)
+        # The client can echo an endpoint we advertised in a sync message.
+        if addr in ATTEMPT.get("sent", ()):
+            print(f"ICE: ignoring echo of our own endpoint {ip}:{port}")
+            return
+        if addr not in self.punch_tasks:
+            self.punch_tasks[addr] = asyncio.get_running_loop().create_task(self._punch(addr))
+
+    async def _punch(self, addr):
+        """Hole punching. Behind a NAT, packets from the client are dropped until we
+        have sent something to the client's address ourselves -- that outbound packet is
+        what creates the mapping that lets its answers in (and the client does the same
+        towards our public address). So check every client candidate actively, fast at
+        first, until it answers or 15 s pass, instead of only answering checks."""
+        attempt = ATTEMPT.get("id")
+        n, t0 = 0, time.monotonic()
+        while (time.monotonic() - t0 < 15 and ATTEMPT.get("id") == attempt
+               and self.peer is None and addr not in self.checked):
+            local, remote = ATTEMPT["local"], ATTEMPT["remote"]
+            txid, req = stun.binding_request(local["ice_ufrag"], remote["ice_ufrag"],
+                                          remote["ice_pwd"], ATTEMPT["tie"])
+            ATTEMPT["checks"][txid] = addr
+            self.transport.sendto(req, addr)
+            n += 1
+            # A reply alone doesn't mean the controlling peer nominated a path.
+            # Keep the mapping active at a lower rate until it checks back.
+            await asyncio.sleep(1.0 if addr in self.verified else (0.05 if n < 20 else 0.25))
+        print(f"ICE: {addr[0]}:{addr[1]} "
+              f"{'answered' if addr in self.verified else 'never answered'} ({n} checks)")
 
     def reset_session(self):
         """Drop the session so the next datagram rebuilds it from the new attempt's creds.
@@ -328,6 +464,10 @@ class UdpLogger(asyncio.DatagramProtocol):
         Each reconnect carries fresh aes256/ice creds, so a session pinned to the old
         attempt can neither decrypt the new client nor be decrypted by it.
         """
+        if self.inject is not None:
+            # EOF releases any keys/buttons held by the previous client.
+            self.inject.stdin.close()
+            self.inject = None
         for task in (self.feedback_task, self.video_task, self.audio_task):
             if task is not None:
                 task.cancel()
@@ -336,6 +476,10 @@ class UdpLogger(asyncio.DatagramProtocol):
         self.session = None
         self.peer = None
         self.checked = set()
+        for task in self.punch_tasks.values():
+            task.cancel()
+        self.punch_tasks = {}
+        self.verified = set()
         self._msg_seq = {}
         self.unacked = collections.defaultdict(dict)
         self.retx_total = 0
@@ -378,10 +522,8 @@ class UdpLogger(asyncio.DatagramProtocol):
             self.video_task = asyncio.get_running_loop().create_task(self._video_loop())
         if AUDIO_CMD:
             self.audio_task = asyncio.get_running_loop().create_task(self._audio_loop())
-        if INJECT_CMD and self.inject is None:
-            # Started once and kept across reconnects: recreating the uinput devices
-            # would make the compositor re-probe them on every attempt.
-            asyncio.get_running_loop().create_task(self._start_inject())
+        if INJECT_CMD and self.inject is None and ATTEMPT.get("owner"):
+            asyncio.get_running_loop().create_task(self._start_inject(self.session))
         self.peer = addr
         self.last_rx = time.monotonic()
         self.feedback_task = asyncio.get_running_loop().create_task(self._feedback_loop())
@@ -419,7 +561,10 @@ class UdpLogger(asyncio.DatagramProtocol):
         """
         for channel, pending in self.unacked.items():
             acked = self.acks.peer_ack[channel] if channel < feedback.NUM_CHANNELS else 0
-            for seq in [s for s in pending if s <= acked]:
+            # The peer advertises the NEXT fragment it needs. For example,
+            # acknowledging a frame ending at 38 advances the vector to 39.
+            # Removing 39 here would make a gap at 39 impossible to repair.
+            for seq in [s for s in pending if s < acked]:
                 _frame, last_sent, retx = pending.pop(seq)
                 if retx == 0:
                     sample = (now - last_sent) * 1000.0
@@ -469,7 +614,9 @@ class UdpLogger(asyncio.DatagramProtocol):
                     late += 1
                 if (now - last_sent) * 1000.0 <= self._rto_ms(retx):
                     continue
-                if retx >= MAX_RETX:
+                # Video is window-bounded. Abandoning even one fragment
+                # permanently blocks the client's in-order video reader.
+                if retx >= MAX_RETX and channel != video.PRIMARY_CHANNEL:
                     del pending[seq]
                     continue
                 bud_channel = channel + reliable.CHANNEL_INDEX_OFFSET
@@ -596,6 +743,8 @@ class UdpLogger(asyncio.DatagramProtocol):
         bugs) or streams live frames from tools/capture_h264.py (--capture).
         """
         await asyncio.sleep(0.2)  # let the client finish its own init burst
+        command = CAPTURE_CMD
+        fallback = CAPTURE_FALLBACK
         while True:
             # 0x1D goes out whenever the encoder (re)starts -- the DLL sends it on the
             # first frame after encode init -- so a capture restarted at a new
@@ -609,17 +758,21 @@ class UdpLogger(asyncio.DatagramProtocol):
             if not CAPTURE_CMD:
                 await self._replay_static()
                 return
-            await self._stream_capture()
-            if not self._capture_restart or self.session is None:
+            try:
+                await self._stream_capture(command, startup_timeout=6 if fallback else None)
+            except OSError as exc:
+                print(f"capture failed: {exc}")
+            if self.session is None:
                 return
-            self._capture_restart = False
-            old = self.capture_proc
-            if old is not None:  # let the old portal session close before opening one
-                try:
-                    await asyncio.wait_for(old.wait(), 3.0)
-                except TimeoutError:
-                    old.kill()
-            print(">> capture restarting (desktop resolution changed)")
+            if self._capture_restart:
+                self._capture_restart = False
+                print(">> capture restarting (desktop resolution changed)")
+            elif fallback:
+                command, fallback = fallback, None
+                print(">> capture failed; trying fallback")
+            else:
+                print(">> no remaining capture methods")
+                return
 
     async def _audio_loop(self):
         """Stream Opus packets from tools/capture_audio.py on app channel 2.
@@ -688,7 +841,7 @@ class UdpLogger(asyncio.DatagramProtocol):
                 print("video send failed:", e)
                 return
 
-    async def _stream_capture(self):
+    async def _stream_capture(self, command, startup_timeout=None):
         """Read capture records and forward them.
 
         Record: [u32 le length][u16 le width][u16 le height][u32 le encode_us][payload].
@@ -699,14 +852,15 @@ class UdpLogger(asyncio.DatagramProtocol):
         forwarded to the client in a 0x22 so its HUD can show it.
         """
         proc = await asyncio.create_subprocess_exec(
-            *CAPTURE_CMD, stdout=asyncio.subprocess.PIPE, stderr=None)
+            *command, stdout=asyncio.subprocess.PIPE, stderr=None)
         self.capture_proc = proc
-        print(">> capture started:", " ".join(CAPTURE_CMD))
+        print(">> capture started:", " ".join(command))
         frame_no = 0
         last_frame_at = None
         try:
             while True:
-                hdr = await proc.stdout.readexactly(12)
+                timeout = startup_timeout if frame_no == 0 else None
+                hdr = await asyncio.wait_for(proc.stdout.readexactly(12), timeout)
                 size, cap_w, cap_h, enc_us = struct.unpack("<IHHI", hdr)
                 if size > 8 << 20:
                     print("capture: implausible frame size", size)
@@ -722,7 +876,7 @@ class UdpLogger(asyncio.DatagramProtocol):
                     # The client reports absolute motion in the size we advertise in
                     # the frame header, so the injector's scaling has to follow it.
                     self._inject_send({"t": "space", "w": cap_w, "h": cap_h})
-                frame = await proc.stdout.readexactly(size)
+                frame = await asyncio.wait_for(proc.stdout.readexactly(size), timeout)
                 if self.session is None or self.peer is None:
                     continue  # between attempts; drop rather than queue stale frames
                 now = time.monotonic()
@@ -732,13 +886,22 @@ class UdpLogger(asyncio.DatagramProtocol):
                 if self._send_frame(frame_no, frame):
                     self._send_frame_stats(enc_us / 1000.0 if enc_us else None, interval)
                 frame_no += 1
+        except asyncio.TimeoutError:
+            print("capture: timed out waiting for first frame")
         except asyncio.IncompleteReadError:
             print("capture ended")
         except Exception as e:
             print("capture/send failed:", e)
         finally:
             if proc.returncode is None:
-                proc.terminate()
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            try:
+                await asyncio.wait_for(proc.communicate(), 3)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.communicate()
 
     def _handle_app_message(self, payload):
         """Route a reassembled app message. Input goes to the uinput child."""
@@ -882,12 +1045,16 @@ class UdpLogger(asyncio.DatagramProtocol):
         b[0], b[1] = min(b[0], x), max(b[1], x)
         b[2], b[3] = min(b[2], y), max(b[3], y)
 
-    async def _start_inject(self):
+    async def _start_inject(self, session):
         if not INJECT_CMD:
             return
         try:
-            self.inject = await asyncio.create_subprocess_exec(
+            proc = await asyncio.create_subprocess_exec(
                 *INJECT_CMD, stdin=asyncio.subprocess.PIPE, stderr=None)
+            if self.session is not session:
+                proc.stdin.close()
+                return
+            self.inject = proc
             print(">> inject started:", " ".join(INJECT_CMD))
             # The capture may already have reported its size; the injector starts
             # with a guess, so hand it the real one rather than waiting for a change.
@@ -926,8 +1093,8 @@ class UdpLogger(asyncio.DatagramProtocol):
             else:
                 self.timer_acks += 1
             return
-        self.acks.note_received(channel, seq)
         if msg_type in (reliable.FLAG_LAST, reliable.FLAG_MORE):
+            self.acks.note_received(channel, seq)
             done = self.reassembler.feed(pt)
             kind = "last" if msg_type == reliable.FLAG_LAST else "more"
             print(f"BUD << reliable ch={channel} seq={seq} ({kind}) pt={len(pt)}")
@@ -940,15 +1107,17 @@ class UdpLogger(asyncio.DatagramProtocol):
                     channel=0), self.peer)
                 self.msg_acks_sent += 1
                 ch, dseq, payload = done
-                print(f"   -> message complete ch={ch} seq={dseq} len={len(payload)}: "
-                      f"{payload[:48].hex()}")
+                if DEBUG_LOGS:
+                    print(f"   -> message complete ch={ch} seq={dseq} len={len(payload)}: "
+                          f"{payload[:48].hex()}")
                 self._handle_app_message(payload)
         else:
             print(f"BUD << type={msg_type:#04x} ch={channel} seq={seq} pt={len(pt)}")
 
     def datagram_received(self, data, addr):
-        with open(UDP_LOG, "a") as f:
-            f.write(f"{addr[0]}:{addr[1]} {data.hex()}\n")
+        if DEBUG_LOGS:
+            with open(UDP_LOG, "a") as f:
+                f.write(f"{addr[0]}:{addr[1]} {data.hex()}\n")
         if bud.is_bud(data):
             self._handle_bud(data, addr)
             return
@@ -956,6 +1125,18 @@ class UdpLogger(asyncio.DatagramProtocol):
             print(f"UDP << {addr[0]}:{addr[1]} non-STUN len={len(data)} {data[:48].hex()}")
             return
         mtype, txid, attrs = stun.parse(data)
+        if mtype == stun.BINDING_SUCCESS and txid in self._stun_tx:  # the STUN server
+            if self._stun_tx[txid] != addr:
+                return
+            mapped = stun.mapped_address(attrs, txid)
+            if not mapped:
+                return
+            del self._stun_tx[txid]
+            if mapped not in self.public_endpoints():
+                print(f"STUN: public address {mapped[0]}:{mapped[1]} "
+                      f"(local port {self.transport.get_extra_info('sockname')[1]})")
+            self.public[addr] = (mapped, time.monotonic())
+            return
         if not ATTEMPT:
             print(f"STUN << {addr} type={mtype:#06x} (no attempt yet, ignored)")
             return
@@ -966,6 +1147,7 @@ class UdpLogger(asyncio.DatagramProtocol):
             print(f"STUN << check from {addr[0]}:{addr[1]} integrity={ok} use_candidate={nominated}")
             if not ok:
                 return
+            self.verified.add(addr)  # it reached us: the path is open, stop punching
             self.transport.sendto(stun.success_response(txid, addr[0], addr[1], local["ice_pwd"]), addr)
             if addr not in self.checked:  # triggered check back to the client
                 self.checked.add(addr)
@@ -975,81 +1157,195 @@ class UdpLogger(asyncio.DatagramProtocol):
                 print(f"STUN >> success + triggered check to {addr[0]}:{addr[1]}")
         elif mtype == stun.BINDING_SUCCESS:
             ok = stun.check_integrity(data, remote["ice_pwd"])
+            if ok and ATTEMPT["checks"].get(txid) == addr:
+                del ATTEMPT["checks"][txid]
+                self.verified.add(addr)
+                mapped = stun.mapped_address(attrs, txid)
+                print(f"ICE: peer sees host as {mapped}")
+                if mapped:
+                    asyncio.create_task(report_peer_mapping(ATTEMPT["id"], mapped))
             print(f"STUN << success from {addr[0]}:{addr[1]} integrity={ok}")
         else:
             print(f"STUN << {addr} type={mtype:#06x}")
 
 
+async def report_peer_mapping(attempt, mapped):
+    """A multi-WAN router may use different exits for STUN and the client."""
+    from ipaddress import ip_address
+    if attempt != ATTEMPT.get("id"):
+        return
+    ip, port = mapped
+    address = ip_address(ip)
+    if address.version == 6:
+        address = address.ipv4_mapped
+    if not address or not address.is_global or address.is_multicast or not port:
+        return
+    endpoint = (str(address), port)
+    if UDP is not None:
+        UDP.peer_mapping = (ATTEMPT["peer"], endpoint, time.monotonic())
+    if endpoint in ATTEMPT["sent"]:
+        return
+    ATTEMPT["sent"].add(endpoint)
+    cand = dict(ip=str(address), port=port, lan=False, from_stun=True, sync=False)
+    try:
+        await ATTEMPT["ws"].send(json.dumps(envelope(
+            "candex", ATTEMPT["peer"], {"attempt_id": attempt}, cand)))
+        print(">> candex (peer observed)", cand)
+    except websockets.exceptions.ConnectionClosed:
+        pass
+
+
 async def handle_offer(ws, msg, args):
     p = msg["payload"]
     attempt, peer = p["attempt_id"], p["from"]
+    owner = p.get("is_owner") in (True, 1)
+    if INJECT_CMD and not owner:
+        print("input: view only; offer does not identify the host account as owner")
     print(f"offer from {p['user']['name']} mode={p['data'].get('mode')} -> answering")
     creds = bud_creds()
-    ATTEMPT.update(local=creds, remote=p["data"]["creds"], tie=secrets.token_bytes(8))
+    ATTEMPT.update(id=attempt, local=creds, remote=p["data"]["creds"],
+                   ws=ws, peer=peer, owner=owner, checks={}, sent=set(),
+                   tie=secrets.token_bytes(8))
     if UDP is not None:
         UDP.reset_session()  # new attempt => new keys; discard the old session
-    with open(UDP_LOG, "a") as f:  # keep both sides' creds next to the packets they protect
-        f.write("# offer_creds " + json.dumps(p["data"]["creds"]) + "\n")
-        f.write("# answer_creds " + json.dumps(creds) + "\n")
+    if DEBUG_LOGS:  # keep both sides' creds next to the packets they protect
+        with open(UDP_LOG, "a") as f:
+            f.write("# offer_creds " + json.dumps(p["data"]["creds"]) + "\n")
+            f.write("# answer_creds " + json.dumps(creds) + "\n")
     await ws.send(json.dumps(envelope("answer", peer,
                                       {"attempt_id": attempt, "approved": True},
                                       {"creds": creds})))
     cand = {"ip": lan_ip(), "port": args.port, "lan": True, "from_stun": False, "sync": False}
+    ATTEMPT["sent"].add((cand["ip"], args.port))
     await ws.send(json.dumps(envelope("candex", peer, {"attempt_id": attempt}, cand)))
     print(">> answer + candex", cand)
+    if UDP is None:
+        return
+    # The public (STUN-reflexive) address, for a client on another network -- what the
+    # DLL's NAT layer reports and the host forwards as from_stun (0x1800921E5).
+    if not UDP.public_ready.is_set():
+        try:
+            await asyncio.wait_for(UDP.public_ready.wait(), 2.0)
+        except asyncio.TimeoutError:
+            pass
+    endpoints = UDP.public_endpoints()
+    # The client may synchronize only the first public candidate. A recent
+    # observation from this same peer can be more accurate than a STUN server.
+    if UDP.peer_mapping:
+        observer, observed, seen = UDP.peer_mapping
+        if (observer == peer and time.monotonic() - seen < 60
+                and any(ip == observed[0] for ip, port in endpoints)):
+            endpoints.insert(0, observed)
+    for endpoint in endpoints:
+        if endpoint in ATTEMPT["sent"]:
+            continue
+        ATTEMPT["sent"].add(endpoint)
+        pub = {"ip": endpoint[0], "port": endpoint[1],
+               "lan": False, "from_stun": True, "sync": False}
+        await ws.send(json.dumps(envelope("candex", peer, {"attempt_id": attempt}, pub)))
+        print(">> candex (public)", pub)
+    for pending in PENDING_CANDS.pop(attempt, []):
+        await handle_candex(pending)
+
+
+# Client candidates that arrived before their offer was answered, by attempt id.
+PENDING_CANDS = {}
+
+
+async def handle_candex(msg):
+    """A client candidate (`candex_relay`): start checking it, which punches our NAT."""
+    p = msg.get("payload") or {}
+    d = p.get("data") or {}
+    ip, port, attempt = d.get("ip"), d.get("port"), p.get("attempt_id")
+    if not ip or not port:
+        return
+    if UDP is not None and attempt == ATTEMPT.get("id"):
+        UDP.add_candidate(ip, int(port))
+        # Mirror the client's synchronization of our public candidate. Preserve
+        # its original wire address (possibly ::ffff:x.y.z.w) in the echo.
+        if d.get("from_stun") and not d.get("sync"):
+            sync = dict(ip=ip, port=int(port), lan=False, from_stun=False, sync=True)
+            await ATTEMPT["ws"].send(json.dumps(envelope(
+                "candex", ATTEMPT["peer"], {"attempt_id": attempt}, sync)))
+            print(">> synchronized", sync)
+    else:
+        PENDING_CANDS.setdefault(attempt, []).append(msg)
+        while len(PENDING_CANDS) > 8:
+            PENDING_CANDS.pop(next(iter(PENDING_CANDS)))
+
+
+SESSION_INVALID = 2  # ws_session's return code when the saved session was refused
 
 
 async def ws_session(args):
-    resp = json.load(open(SESSION))
-    sid = find_key(resp, "session_id") or find_key(resp, "id")
+    """One signaling connection. Returns 0 when it ends normally (timeout or the server
+    closing it), 1 on an error, SESSION_INVALID when kessel refused the session."""
+    global CLOSE_REASON
+    sid = session_id()
     if not sid:
         print("no session id in", SESSION)
-        return 1
+        return SESSION_INVALID
     url = f"{WS}/?session_id={sid}&role=host&version=1&build={BUILD}&sdk_version={SDK_VERSION}"
-    for path in (RAW_LOG, UDP_LOG):
-        if not os.path.exists(path):
-            save_private(path, "")
-    if args.answer:
+    if DEBUG_LOGS:
+        for path in (RAW_LOG, UDP_LOG):
+            if not os.path.exists(path):
+                save_private(path, "")
+    if args.answer and UDP is None:  # a reconnect keeps the socket it already has
         loop = asyncio.get_running_loop()
         await loop.create_datagram_endpoint(UdpLogger, local_addr=("0.0.0.0", args.port))
         print("UDP listening on", args.port)
     print("connecting", url.replace(sid, "<sid>"))
+    CLOSE_REASON = None
     try:
         async with websockets.connect(url, additional_headers=headers(args.platform, sid),
                                       ssl=ssl.create_default_context(), open_timeout=10) as ws:
             update = conn_update(args)
             await ws.send(json.dumps(update))
             print(">> conn_update", json.dumps(update["payload"]).replace(device_id(), "<dev>"))
-            print("connected; listening", args.seconds, "s")
+            print("connected; listening", f"{args.seconds} s" if args.seconds else "until stopped")
             try:
-                async with asyncio.timeout(args.seconds):
+                timer = contextlib.nullcontext()
+                if args.seconds:
+                    if hasattr(asyncio, "timeout"):
+                        timer = asyncio.timeout(args.seconds)
+                    else:
+                        from async_timeout import timeout
+                        timer = timeout(args.seconds)
+                async with timer:
                     async for msg in ws:
-                        with open(RAW_LOG, "a") as f:  # unredacted, for analysis; 600 via save_private
-                            f.write(msg if isinstance(msg, str) else msg.hex())
-                            f.write("\n")
+                        if DEBUG_LOGS:
+                            with open(RAW_LOG, "a") as f:  # unredacted; 600 via save_private
+                                f.write(msg if isinstance(msg, str) else msg.hex())
+                                f.write("\n")
                         try:
                             parsed = json.loads(msg)
                         except ValueError:
                             print("<< (raw)", msg[:300])
                             continue
                         print("<<", parsed.get("action"), json.dumps(redact(parsed.get("payload")))[:400])
+                        if parsed.get("action") == "close":
+                            CLOSE_REASON = (parsed.get("payload") or {}).get("reason")
                         if args.answer and parsed.get("action") == "offer_relay":
                             await handle_offer(ws, parsed, args)
-            except TimeoutError:
+                        if args.answer and parsed.get("action") == "candex_relay":
+                            await handle_candex(parsed)
+            except asyncio.TimeoutError:
                 pass
             finally:
                 # Never leave the desktop at a client's resolution after we exit.
                 if UDP is not None and UDP.res_applied and RESOLUTION_CMD is not None:
                     UDP.reset_session()
                     await UDP._restore_resolution()
-            print("done, close code", ws.close_code)
+            print("done, close code", ws.close_code, "reason", CLOSE_REASON)
     except websockets.InvalidStatus as e:
         print("upgrade rejected: HTTP", e.response.status_code, e.response.body[:300])
-        return 1
+        return SESSION_INVALID if e.response.status_code in (401, 403) else 1
+    if CLOSE_REASON in SESSION_REASONS:
+        return SESSION_INVALID
     return 0
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("auth")
@@ -1057,7 +1353,7 @@ def main():
     a.add_argument("--platform", default="linux")
     w = sub.add_parser("ws")
     w.add_argument("--platform", default="linux")
-    w.add_argument("--seconds", type=int, default=60)
+    w.add_argument("--seconds", type=int, default=60, help="0 = run until stopped")
     w.add_argument("--name", default=platform.node() or "linux-host")
     w.add_argument("--answer", action="store_true", help="approve offers and log client UDP")
     w.add_argument("--port", type=int, default=8000, help="UDP port advertised in candex")
@@ -1066,6 +1362,7 @@ def main():
     w.add_argument("--video", help="Annex-B H.264 file to send repeatedly on channel 1")
     w.add_argument("--capture", help="command emitting [u32le len][frame] records "
                                      "(see tools/capture_h264.py); overrides --video")
+    w.add_argument("--capture-fallback", help="second capture command if the first fails")
     w.add_argument("--inject", help="command reading JSON input events on stdin "
                                     "(see tools/inject_input.py)")
     w.add_argument("--audio",
@@ -1089,11 +1386,16 @@ def main():
                    help="video header flags byte (+9); 0x10 = host session active")
     h = sub.add_parser("hosts")
     h.add_argument("--platform", default="linux")
-    args = p.parse_args()
+    return p
+
+
+def apply_args(args):
+    """Copy the ws options into the module globals the host reads."""
     if getattr(args, "tx_key", None):
         global TX_KEY, VIDEO_FRAME, VIDEO_FPS, VIDEO_W, VIDEO_H
         global VIDEO_KIND, VIDEO_KIND_P, VIDEO_FLAGS, CAPTURE_CMD, VIDEO_TS
-        global INJECT_CMD, RESOLUTION_CMD, AUDIO_CMD
+        global INJECT_CMD, RESOLUTION_CMD, AUDIO_CMD, CAPTURE_FALLBACK
+        CAPTURE_FALLBACK = shlex.split(args.capture_fallback) if args.capture_fallback else None
         TX_KEY = args.tx_key
         if getattr(args, "audio", None):
             AUDIO_CMD = shlex.split(args.audio)
@@ -1115,6 +1417,11 @@ def main():
             print(f"video: {len(VIDEO_FRAME)} B from {args.video}, "
                   f"{VIDEO_W}x{VIDEO_H} @ {VIDEO_FPS} fps, "
                   f"header={'be' if video.BIG_ENDIAN_HEADER else 'le'}")
+
+
+def main():
+    args = build_parser().parse_args()
+    apply_args(args)
     if args.cmd == "auth":
         return cmd_auth(args)
     if args.cmd == "hosts":

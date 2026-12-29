@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""p4l -- the one command for hosting this Linux desktop over Parsec.
+
+    ./p4l            log in if needed, then host until Ctrl-C (same as `./p4l start`)
+    ./p4l login      log in again (e.g. as a different account)
+    ./p4l logout     forget the saved session
+    ./p4l doctor     probe desktop capture and input without signing in
+
+`start` asks for your Parsec email, password and 2FA code the first time, saves only
+the resulting session (never the password) in ~/.config/parsec4linux/session.json, and
+from then on starts straight away. It keeps hosting -- client after client, and
+through network drops -- until you stop it. Run it from a terminal inside your desktop
+session (Wayland asks once for screen-share permission).
+
+Without a terminal (a systemd service, say) it can't prompt, so it logs in with
+~/.config/parsec4linux/creds.json {"email": ..., "password": ...} if that exists.
+
+Everything else lives in tools/: kessel_probe.py is the host itself and keeps its
+protocol-debugging switches; the capture/input/audio/resolution helpers run as child
+processes under the system python3 (they need PyGObject).
+"""
+import argparse
+import asyncio
+import getpass
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+TOOLS = os.path.join(ROOT, "tools")
+
+try:
+    import websockets  # noqa: F401
+    import cryptography  # noqa: F401
+except ImportError:
+    # Fall back to a project venv before giving up.
+    # (Compare prefixes: a venv's python is a symlink to the very same system binary.)
+    venv = os.path.join(ROOT, ".venv")
+    venv_py = os.path.join(venv, "bin", "python")
+    if os.path.exists(venv_py) and os.path.realpath(sys.prefix) != os.path.realpath(venv):
+        os.execv(venv_py, [venv_py, os.path.realpath(__file__)] + sys.argv[1:])
+    sys.exit("p4l needs the Python packages websockets and cryptography:\n"
+             "  python3 -m venv .venv && .venv/bin/pip install websockets cryptography\n"
+             "(p4l picks up ./.venv by itself)")
+
+sys.path.insert(0, TOOLS)
+import kessel_probe as kp  # noqa: E402
+import desktop  # noqa: E402
+
+# The helpers need gi (PyGObject), which comes with the system interpreter, not a venv.
+SYS_PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
+
+
+# --- login -------------------------------------------------------------------------
+
+def _error_text(resp):
+    if isinstance(resp, dict):
+        for k in ("error", "message", "msg"):
+            if resp.get(k):
+                return str(resp[k])
+        return json.dumps(kp.redact(resp))
+    return (resp or b"")[:300].decode(errors="replace")
+
+
+def _creds_file():
+    try:
+        c = json.load(open(kp.CREDS))
+        return c.get("email"), c.get("password")
+    except (OSError, ValueError):
+        return None, None
+
+
+def login():
+    """Interactive login; falls back to creds.json without a terminal. True on success."""
+    file_email, file_password = _creds_file()
+    if not sys.stdin.isatty():
+        if not (file_email and file_password):
+            print("p4l: not logged in, and there is no terminal to ask for a password.\n"
+                  "     Run ./p4l once in a terminal, or put your email and password in\n"
+                  f"     {kp.CREDS}", file=sys.stderr)
+            return False
+        email, password = file_email, file_password
+    else:
+        print("Log in to Parsec (only the session is saved, not the password).")
+        prompt = f"Email [{file_email}]: " if file_email else "Email: "
+        email = input(prompt).strip() or file_email
+        password = getpass.getpass("Password: ")
+    tfa = None
+    for _ in range(4):
+        status, resp = kp.login(email, password, tfa)
+        if status in (200, 201):
+            print("Logged in.")
+            return True
+        msg = _error_text(resp)
+        # The exact error bodies aren't documented, so match on the whole response
+        # (a flag like "tfa_required" may sit beside the message).
+        low = (json.dumps(resp) if isinstance(resp, dict) else msg).lower()
+        if not sys.stdin.isatty():
+            print(f"p4l: login failed (HTTP {status}): {msg}", file=sys.stderr)
+            return False
+        if "tfa" in low or "2fa" in low or "two-factor" in low or "two factor" in low:
+            if tfa:
+                print("That code was not accepted.")
+            tfa = input("2FA code: ").strip()
+            continue
+        print(f"Login failed (HTTP {status}): {msg}")
+        # A login from a device Parsec hasn't seen is held until you click the link it
+        # emails. The device id (~/.config/parsec4linux/device_id) is kept, so this is
+        # once per machine.
+        if "confirm" in low or "verif" in low or "approv" in low or "new device" in low:
+            input("Parsec emailed you a link to approve this device. "
+                  "Click it, then press Enter: ")
+            continue
+        return False
+    return False
+
+
+def ensure_login():
+    ok = kp.session_valid()
+    if ok is None:
+        print("p4l: can't reach Parsec to check the session; trying it anyway")
+        return True
+    return True if ok else login()
+
+
+# --- host --------------------------------------------------------------------------
+
+def probe(a):
+    desktop.session_env()
+    try:
+        raw = subprocess.check_output(
+            [SYS_PY, os.path.join(TOOLS, "desktop.py"), a.source,
+             a.input_backend if a.input else "off"], text=True, timeout=20)
+        result = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise SystemExit(f"p4l: desktop detection failed: {exc}")
+    print("p4l: desktop:", result["session"])
+    for message in result["messages"]:
+        print("  " + message)
+    print("p4l: capture:", " -> ".join(result["capture"]) or "none")
+    print("p4l: input:", " -> ".join(result["input"]) or "view only")
+    if not result["capture"]:
+        raise SystemExit("p4l: no usable capture method; check the desktop session and GStreamer")
+    return result
+
+
+def desktop_size():
+    """Current mode from Mutter, so the injected pointer lines up 1:1; None if unknown."""
+    try:
+        out = subprocess.run([SYS_PY, os.path.join(TOOLS, "display_mode.py"), "get"],
+                             capture_output=True, text=True, timeout=10).stdout
+        w, h = json.loads(out.strip().splitlines()[-1])["size"]
+        return f"{w}x{h}"
+    except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired):
+        return None
+
+
+def tool(name, *args):
+    return shlex.join([SYS_PY, os.path.join(TOOLS, name), *map(str, args)])
+
+
+def ws_argv(a, methods):
+    argv = ["ws", "--answer", "--seconds", "0", "--name", a.name,
+            "--port", str(a.port), "--fps", str(a.fps)]
+    for i, source in enumerate(methods["capture"]):
+        capture = "nice -n 10 " + tool(
+            "capture_h264.py", "--source", source, "--cursor", a.cursor,
+            "--fps", a.fps, "--keyint", a.fps, "--bitrate", a.bitrate, "--quality", a.quality)
+        argv += ["--capture-fallback" if i else "--capture", capture]
+    if methods["input"]:
+        extra = []
+        for backend in methods["input"]:
+            extra += ["--backend", backend]
+        if "uinput" in methods["input"]:
+            size = desktop_size()
+            if size:
+                extra += ["--desktop", size]
+        argv += ["--inject", tool("inject_input.py", *extra)]
+    if a.audio:
+        argv += ["--audio", tool("capture_audio.py", "--bitrate", a.audio_kbps)]
+    if a.resolution:
+        argv += ["--resolution-cmd", tool("display_mode.py")]
+    return argv
+
+
+async def host_until_stopped(ns):
+    """Keep a signaling connection up; return only when the session is refused."""
+    delay = 1
+    while True:
+        try:
+            rc = await kp.ws_session(ns)
+        except Exception as e:  # network trouble: DNS, reset, handshake timeout...
+            print(f"p4l: connection error: {e!r}")
+            rc = 1
+        if rc == kp.SESSION_INVALID:
+            return rc
+        delay = 1 if rc == 0 else min(delay * 2, 60)
+        print(f"p4l: reconnecting in {delay} s")
+        await asyncio.sleep(delay)
+
+
+def _raise_interrupt(*_):
+    raise KeyboardInterrupt
+
+
+def drop_udp():
+    """The UDP socket belongs to the event loop that made it; a new loop needs its own."""
+    if kp.UDP is not None:
+        kp.UDP.transport.close()
+        kp.UDP = None
+
+
+def cmd_start(a):
+    methods = probe(a)
+    if not ensure_login():
+        return 1
+    kp.DEBUG_LOGS = a.debug_logs
+    ns = kp.build_parser().parse_args(ws_argv(a, methods))
+    kp.apply_args(ns)
+    print(f"p4l: hosting as '{a.name}' -- connect from a Parsec client signed in to "
+          "this account. Ctrl-C to stop.")
+    # `kill` / `systemctl stop` should clean up (restore the resolution) like Ctrl-C.
+    signal.signal(signal.SIGTERM, _raise_interrupt)
+    while True:
+        try:
+            asyncio.run(host_until_stopped(ns))
+        except KeyboardInterrupt:
+            print("\np4l: stopped")
+            return 0
+        drop_udp()
+        print("p4l: Parsec refused the saved session; log in again")
+        if not login():
+            return 1
+
+
+def cmd_login(_a):
+    return 0 if login() else 1
+
+
+def cmd_logout(_a):
+    try:
+        os.remove(kp.SESSION)
+        print("Logged out (session removed).")
+    except FileNotFoundError:
+        print("Not logged in.")
+    return 0
+
+
+def main():
+    # Redirected to a log (nohup, systemd), stdout would be block-buffered and the log
+    # would stay empty for minutes; PYTHONUNBUFFERED in the env is too late for us.
+    sys.stdout.reconfigure(line_buffering=True)
+    p = argparse.ArgumentParser(prog="p4l", description="Host this Linux desktop over Parsec.")
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("start", help="log in if needed, then host (the default)")
+    doctor = sub.add_parser("doctor", help="check desktop support without signing in")
+    sub.add_parser("login", help="log in (again)")
+    sub.add_parser("logout", help="forget the saved session")
+    for q in (p, s, doctor):
+        q.add_argument("--source", choices=("auto", "pipewire", "x11"), default="auto")
+        q.add_argument("--input-backend", choices=("auto", "xtest", "uinput"), default="auto")
+        q.add_argument("--no-input", dest="input", action="store_false", help="view only")
+    for q in (p, s):
+        q.add_argument("--name", default=os.uname().nodename or "linux-host",
+                       help="name shown in the client's computer list (default: hostname)")
+        q.add_argument("--quality", choices=("latency", "balanced", "quality"),
+                       default="latency",
+                       help="Parsec's Quality setting; slower x264 presets for a better "
+                            "picture at the cost of CPU (default: latency)")
+        q.add_argument("--bitrate", type=int, default=3000, help="video kbit/s (default 3000)")
+        q.add_argument("--fps", type=int, default=30)
+        q.add_argument("--audio-kbps", type=int, default=128)
+        q.add_argument("--no-audio", dest="audio", action="store_false")
+        q.add_argument("--no-resolution", dest="resolution", action="store_false",
+                       help="ignore resolution changes the client asks for")
+        q.add_argument("--cursor", choices=("hidden", "embedded"), default="hidden")
+        q.add_argument("--port", type=int, default=8000, help="UDP port (default 8000)")
+        q.add_argument("--debug-logs", action="store_true",
+                       help="write the raw packet logs (large, and they contain the "
+                            "session keys) to ~/.config/parsec4linux")
+    a = p.parse_args()
+    if a.cmd == "doctor":
+        result = probe(a)
+        return int(a.input and not result["input"])
+    return {"login": cmd_login, "logout": cmd_logout}.get(a.cmd, cmd_start)(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

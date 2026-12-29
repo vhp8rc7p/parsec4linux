@@ -8,6 +8,7 @@ encoder and the Parsec protocol stay in separate processes.
 stdout framing:  [u32 little-endian length][Annex-B frame bytes] ...
 
 Sources:
+  x11           the current X display via ximagesrc, with sizing from xrandr.
   videotestsrc  a moving test pattern. Needs no portal consent, so it is the right way
                 to prove the live pipeline (continuous frames, P-frames, realistic
                 multi-fragment sizes) before adding screen-capture permissions.
@@ -20,12 +21,21 @@ x264 is configured for streaming, matching what a Parsec client accepts:
   * key-int-max so IDRs recur
   * h264parse config-interval=-1 -> SPS/PPS repeat with every keyframe, so a client
     that joins late (or loses the first frames) can still start decoding
+
+--quality mirrors the Windows host's "Quality" setting (Lowest Latency / Balanced /
+Highest Quality). There it is stored as `encoder_min_qp` = 5 / 0 / 64 and handed to a
+GPU encoder; here the encoder is x264 on the CPU, where the lever is the speed preset:
+a slower preset spends more CPU per frame for a better picture at the same bitrate.
+All three keep tune=zerolatency and no B-frames, so none of them adds frames of delay;
+what they add is encode time, and on a saturated CPU, dropped frames.
 """
 import argparse
 import collections
 import os
 import random
+import re
 import struct
+import subprocess
 import sys
 import time
 
@@ -38,6 +48,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from parsec4linux.video import encode_size  # noqa: E402
 
 PORTAL_NAME = "org.freedesktop.portal.Desktop"
+
+# --quality -> x264 speed preset. "latency" is the pipeline as it always was.
+QUALITY_PRESETS = {"latency": "ultrafast", "balanced": "superfast", "quality": "veryfast"}
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 SCREENCAST = "org.freedesktop.portal.ScreenCast"
 TOKEN_FILE = os.path.expanduser("~/.config/parsec4linux/portal_token")
@@ -202,8 +215,13 @@ def build_pipeline(args):
         # nothing -- a connecting client sat on "getting things ready" until something
         # repainted. Re-sending the last buffer when idle keeps a floor of frames; x264
         # turns an unchanged frame into a P-frame of a few hundred bytes.
-        props += f" keepalive-time={args.keepalive_ms}"
-        src = (f"pipewiresrc{props} do-timestamp=true "
+        if args.source == "pipewire":
+            probe = Gst.ElementFactory.make("pipewiresrc")
+            if probe is not None and probe.find_property("keepalive-time"):
+                props += f" keepalive-time={args.keepalive_ms}"
+        source = (f"ximagesrc use-damage=false show-pointer={str(args.cursor == 'embedded').lower()}"
+                  if args.source == "x11" else f"pipewiresrc{props} do-timestamp=true")
+        src = (f"{source} "
                f"! videorate drop-only=true ! video/x-raw,framerate={args.fps}/1 "
                f"! identity name=stamp ! {scale}")
     return Gst.parse_launch(
@@ -219,7 +237,7 @@ def build_pipeline(args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--source", choices=("videotestsrc", "pipewire"), default="videotestsrc")
+    p.add_argument("--source", choices=("videotestsrc", "pipewire", "x11"), default="videotestsrc")
     p.add_argument("--node", help="PipeWire node id from the portal (skips the portal)")
     p.add_argument("--fd", type=int, default=None, help="PipeWire remote fd (internal)")
     p.add_argument("--pattern", default="smpte", help="videotestsrc pattern")
@@ -247,7 +265,12 @@ def main():
     p.add_argument("--keyint", type=int, default=0,
                    help="IDR interval in frames (default: fps, i.e. 1 s)")
     p.add_argument("--bitrate", type=int, default=4000, help="kbit/s")
-    p.add_argument("--preset", default="ultrafast")
+    p.add_argument("--quality", choices=tuple(QUALITY_PRESETS), default="latency",
+                   help="the Windows host's Quality setting: latency (ultrafast), "
+                        "balanced (superfast) or quality (veryfast). Slower presets "
+                        "look better at the same bitrate but cost CPU per frame")
+    p.add_argument("--preset", default=None,
+                   help="raw x264 speed preset; overrides --quality")
     p.add_argument("--threads", type=int, default=0,
                    help="x264 threads (0 = one per core)")
     p.add_argument("--sliced-threads", dest="sliced_threads",
@@ -262,6 +285,8 @@ def main():
                         "earlier benchmark found no frame-rate difference, which is the "
                         "wrong metric -- this is a latency control.")
     args = p.parse_args()
+    if args.preset is None:
+        args.preset = QUALITY_PRESETS[args.quality]
 
     Gst.init(None)
 
@@ -277,6 +302,16 @@ def main():
     # Native-resolution encoding: ask the source how big it actually is, then encode
     # at that size (even-rounded, capped) rather than at a size chosen on the command
     # line. --width/--height become the cap, not the target.
+    if args.source == "x11" and not args.native_off:
+        try:
+            modes = subprocess.check_output(["xrandr", "--current"], text=True, timeout=5,
+                                            env=dict(os.environ, LC_ALL="C"))
+            size = re.search(r"current (\d+) x (\d+)", modes)
+            if size:
+                w, h = map(int, size.groups())
+                args.width, args.height = encode_size(w, h, args.max_w, args.max_h)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"capture: xrandr failed: {exc}", file=sys.stderr)
     if args.source == "pipewire" and not args.native_off:
         got = portal.size if portal else None
         if got:
@@ -369,7 +404,8 @@ def main():
         print("failed to start pipeline", file=sys.stderr, flush=True)
         return 1
     print(f"capture: {args.source} {args.width}x{args.height}@{args.fps} "
-          f"{args.bitrate}kbps", file=sys.stderr, flush=True)
+          f"{args.bitrate}kbps quality={args.quality} preset={args.preset}",
+          file=sys.stderr, flush=True)
     try:
         loop.run()
     except KeyboardInterrupt:
