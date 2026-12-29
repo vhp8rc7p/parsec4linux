@@ -42,6 +42,32 @@ portal 可能需要在本机确认共享。没有可用输入方法时只能观�
 可用 `--source x11`、`--source pipewire`、`--input-backend xtest` 或
 `--input-backend uinput` 指定方法，使用 `--no-input` 禁用输入。
 
+## 运行日志和故障诊断
+
+用启动主机的 Linux 用户执行以下命令，无需重新登录 Parsec。
+
+```sh
+./p4l status                # 实时状态和性能指标
+./p4l status --json
+./p4l diagnose              # 当前告警、近期故障和恢复记录
+./p4l logs --follow         # 显示最近 60 条记录并跟踪新事件
+./p4l logs --level error
+./p4l logs --session abc123def456 --json -n 20
+./p4l export-logs           # 在当前目录生成本地 ZIP，不会上传
+```
+
+日志使用 UTC 时间和 JSON Lines 格式，默认目录为 `~/.local/state/parsec4linux`。
+每个文件默认上限 5 MiB，保留四个备份。可用
+`./p4l start --log-level debug --log-size-mb 10 --log-backups 3` 修改。
+状态每秒更新，INFO 每五秒记录一次指标，DEBUG 每秒一次。
+`--debug-logs` 现在只开启安全调试事件，不再保存原始数据包和密钥。
+旧版日志可能包含敏感信息，不会被导出。分享前请检查 ZIP 内容。
+
+视频有待确认数据且确认序号连续三秒没有推进时，主机会报告 `video.stalled`。
+`next_needed` 表示客户端等待的分片。五秒没有新帧时会报告 `capture.stalled`，
+静止桌面也可能触发该告警。`retry_pct` 是重传比例，无法直接反映丢包率。
+输入统计只包含事件数量，不能证明远端应用已响应点击。
+
 ## 已经实现
 
 - kessel REST 登录与 WebSocket 信令；被控端会出现在客户端的机器列表里

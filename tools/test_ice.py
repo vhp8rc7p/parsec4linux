@@ -16,7 +16,6 @@ class CandidateTests(unittest.IsolatedAsyncioTestCase):
         self.udp._punch = AsyncMock()
         for change in (
             patch.object(host, "UDP", self.udp),
-            patch.object(host, "DEBUG_LOGS", False),
             patch.object(host, "PENDING_CANDS", {}),
             patch.object(host, "ATTEMPT", dict(id="a", peer="client", ws=self.ws, sent=set())),
         ):

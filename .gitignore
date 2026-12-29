@@ -17,6 +17,8 @@ ida-backup/
 # Captures and credentials — these contain session keys, and a capture can contain
 # the peer's clipboard contents.
 *.log
+host.jsonl*
+p4l-diagnostics-*.zip
 client_init.json
 creds.json
 session.json

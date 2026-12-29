@@ -5,6 +5,10 @@
     ./p4l login      log in again (e.g. as a different account)
     ./p4l logout     forget the saved session
     ./p4l doctor     probe desktop capture and input without signing in
+    ./p4l status     check live state and stream metrics
+    ./p4l logs -f    follow local diagnostic events
+    ./p4l diagnose   summarize current issues and recent failures
+    ./p4l export-logs  create a private local diagnostic ZIP
 
 `start` asks for your Parsec email, password and 2FA code the first time, saves only
 the resulting session (never the password) in ~/.config/parsec4linux/session.json, and
@@ -26,29 +30,35 @@ import json
 import os
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
 TOOLS = os.path.join(ROOT, "tools")
 
-try:
-    import websockets  # noqa: F401
-    import cryptography  # noqa: F401
-except ImportError:
-    # Fall back to a project venv before giving up.
-    # (Compare prefixes: a venv's python is a symlink to the very same system binary.)
-    venv = os.path.join(ROOT, ".venv")
-    venv_py = os.path.join(venv, "bin", "python")
-    if os.path.exists(venv_py) and os.path.realpath(sys.prefix) != os.path.realpath(venv):
-        os.execv(venv_py, [venv_py, os.path.realpath(__file__)] + sys.argv[1:])
-    sys.exit("p4l needs the Python packages websockets and cryptography:\n"
-             "  python3 -m venv .venv && .venv/bin/pip install websockets cryptography\n"
-             "(p4l picks up ./.venv by itself)")
-
 sys.path.insert(0, TOOLS)
-import kessel_probe as kp  # noqa: E402
 import desktop  # noqa: E402
+import diagnostics as diag  # noqa: E402
+
+
+def load_host():
+    global kp
+    try:
+        import websockets  # noqa: F401
+        import cryptography  # noqa: F401
+    except ImportError:
+        # Fall back to a project venv before giving up.
+        # (Compare prefixes: a venv's python is a symlink to the very same system binary.)
+        venv = os.path.join(ROOT, ".venv")
+        venv_py = os.path.join(venv, "bin", "python")
+        if os.path.exists(venv_py) and os.path.realpath(sys.prefix) != os.path.realpath(venv):
+            os.execv(venv_py, [venv_py, os.path.realpath(__file__)] + sys.argv[1:])
+        sys.exit("p4l needs the Python packages websockets and cryptography:\n"
+                 "  python3 -m venv .venv && .venv/bin/pip install websockets cryptography\n"
+                 "(p4l picks up ./.venv by itself)")
+    import kessel_probe as kp
+
 
 # The helpers need gi (PyGObject), which comes with the system interpreter, not a venv.
 SYS_PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else "python3"
@@ -95,18 +105,19 @@ def login():
             print("Logged in.")
             return True
         msg = _error_text(resp)
+        diag.emit("login.failed", "WARNING", status=status)
         # The exact error bodies aren't documented, so match on the whole response
         # (a flag like "tfa_required" may sit beside the message).
         low = (json.dumps(resp) if isinstance(resp, dict) else msg).lower()
         if not sys.stdin.isatty():
-            print(f"p4l: login failed (HTTP {status}): {msg}", file=sys.stderr)
+            print(f"p4l: login failed (HTTP {status})", file=sys.stderr)
             return False
         if "tfa" in low or "2fa" in low or "two-factor" in low or "two factor" in low:
             if tfa:
                 print("That code was not accepted.")
             tfa = input("2FA code: ").strip()
             continue
-        print(f"Login failed (HTTP {status}): {msg}")
+        print(f"Login failed (HTTP {status})")
         # A login from a device Parsec hasn't seen is held until you click the link it
         # emails. The device id (~/.config/parsec4linux/device_id) is kept, so this is
         # once per machine.
@@ -136,6 +147,7 @@ def probe(a):
              a.input_backend if a.input else "off"], text=True, timeout=20)
         result = json.loads(raw)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        diag.failure("desktop.failed", exc)
         raise SystemExit(f"p4l: desktop detection failed: {exc}")
     print("p4l: desktop:", result["session"])
     for message in result["messages"]:
@@ -143,7 +155,14 @@ def probe(a):
     print("p4l: capture:", " -> ".join(result["capture"]) or "none")
     print("p4l: input:", " -> ".join(result["input"]) or "view only")
     if not result["capture"]:
+        diag.emit("desktop.failed", "ERROR")
         raise SystemExit("p4l: no usable capture method; check the desktop session and GStreamer")
+    diag.config = dict(desktop=result["session"], capture=result["capture"][0],
+                       input=(result["input"] or ["off"])[0], target_fps=a.fps if hasattr(a, "fps") else 0,
+                       audio_enabled=getattr(a, "audio", False))
+    diag.emit("desktop.ready", **diag.config)
+    if a.input and not result["input"]:
+        diag.emit("input.disabled", "WARNING")
     return result
 
 
@@ -188,17 +207,20 @@ def ws_argv(a, methods):
 
 async def host_until_stopped(ns):
     """Keep a signaling connection up; return only when the session is refused."""
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: diag.failure("runtime.error", context.get("exception")))
+    monitor = asyncio.create_task(diag.monitor(kp))  # strong reference for the lifetime of this loop
     delay = 1
     while True:
         try:
             rc = await kp.ws_session(ns)
         except Exception as e:  # network trouble: DNS, reset, handshake timeout...
-            print(f"p4l: connection error: {e!r}")
+            diag.failure("network.error", e)
             rc = 1
         if rc == kp.SESSION_INVALID:
             return rc
         delay = 1 if rc == 0 else min(delay * 2, 60)
-        print(f"p4l: reconnecting in {delay} s")
+        diag.emit("signal.retry", "WARNING", delay_s=delay)
         await asyncio.sleep(delay)
 
 
@@ -214,10 +236,26 @@ def drop_udp():
 
 
 def cmd_start(a):
+    diag.recorder = diag.Recorder(diag.ROOT, "DEBUG" if a.debug_logs else a.log_level,
+                                  a.log_size_mb * 1024 * 1024, a.log_backups)
+    diag.emit("host.start")
+    diag.emit("host.status", state="starting")
+    try:
+        return run_host(a)
+    except Exception as exc:
+        diag.failure("host.error", exc)
+        return 1
+    finally:
+        diag.emit("host.stop")
+        diag.emit("host.status", state="stopped")
+        diag.recorder.close()
+        diag.recorder = None
+
+
+def run_host(a):
     methods = probe(a)
     if not ensure_login():
         return 1
-    kp.DEBUG_LOGS = a.debug_logs
     ns = kp.build_parser().parse_args(ws_argv(a, methods))
     kp.apply_args(ns)
     print(f"p4l: hosting as '{a.name}' -- connect from a Parsec client signed in to "
@@ -255,6 +293,7 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     p = argparse.ArgumentParser(prog="p4l", description="Host this Linux desktop over Parsec.")
     sub = p.add_subparsers(dest="cmd")
+    diag.arguments(sub)
     s = sub.add_parser("start", help="log in if needed, then host (the default)")
     doctor = sub.add_parser("doctor", help="check desktop support without signing in")
     sub.add_parser("login", help="log in (again)")
@@ -264,7 +303,7 @@ def main():
         q.add_argument("--input-backend", choices=("auto", "xtest", "uinput"), default="auto")
         q.add_argument("--no-input", dest="input", action="store_false", help="view only")
     for q in (p, s):
-        q.add_argument("--name", default=os.uname().nodename or "linux-host",
+        q.add_argument("--name", default=socket.gethostname() or "linux-host",
                        help="name shown in the client's computer list (default: hostname)")
         q.add_argument("--quality", choices=("latency", "balanced", "quality"),
                        default="latency",
@@ -279,12 +318,19 @@ def main():
         q.add_argument("--cursor", choices=("hidden", "embedded"), default="hidden")
         q.add_argument("--port", type=int, default=8000, help="UDP port (default 8000)")
         q.add_argument("--debug-logs", action="store_true",
-                       help="write the raw packet logs (large, and they contain the "
-                            "session keys) to ~/.config/parsec4linux")
+                       help="enable safe debug events and one-second metrics")
+        q.add_argument("--log-level", type=str.upper, choices=diag.LEVELS, default="INFO")
+        q.add_argument("--log-size-mb", type=int, default=5, help="MiB per log file (1-100)")
+        q.add_argument("--log-backups", type=int, default=4, help="rotated logs to keep (1-20)")
     a = p.parse_args()
+    if a.cmd in ("status", "logs", "diagnose", "export-logs"):
+        return diag.command(a)
+    if not 1 <= a.log_size_mb <= 100 or not 1 <= a.log_backups <= 20:
+        p.error("use --log-size-mb 1..100 and --log-backups 1..20")
     if a.cmd == "doctor":
         result = probe(a)
         return int(a.input and not result["input"])
+    load_host()
     return {"login": cmd_login, "logout": cmd_logout}.get(a.cmd, cmd_start)(a)
 
 

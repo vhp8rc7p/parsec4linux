@@ -28,6 +28,7 @@ import urllib.request
 import websockets
 
 import stun
+import diagnostics as diag
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
 from parsec4linux import audio as paudio, app, bud, feedback, reliable, video  # noqa: E402
@@ -102,17 +103,12 @@ CFG = os.path.expanduser("~/.config/parsec4linux")
 CREDS = os.path.join(CFG, "creds.json")
 SESSION = os.path.join(CFG, "session.json")
 DEVICE = os.path.join(CFG, "device_id")
-RAW_LOG = os.path.join(CFG, "ws_raw.log")
-UDP_LOG = os.path.join(CFG, "udp_raw.log")
-# The two raw logs above hold every packet plus the session keys that decrypt them.
-# Essential while reversing the protocol, but they grow without bound (tens of MB per
-# session) and are sensitive, so the everyday launcher (p4l) turns them off.
-DEBUG_LOGS = True
 # kessel `close` reasons meaning the saved session is no good: log in again.
 SESSION_REASONS = {"INVALID_SESSION", "TFA_REQUIRED", "USER_UNCONFIRMED"}
 CLOSE_REASON = None
 
-SECRET_KEYS = {"session_id", "password", "token", "secret", "host_secret", "id"}
+SECRET_KEYS = {"session_id", "password", "token", "secret", "host_secret", "id",
+               "ice_pwd", "ice_ufrag", "fingerprint", "aes256", "email", "creds"}
 
 
 def save_private(path, text):
@@ -227,7 +223,7 @@ def cmd_auth(args):
     status, resp = login(creds["email"], creds["password"], args.tfa, args.platform)
     print("HTTP", status)
     if isinstance(resp, bytes):
-        print(resp[:500])
+        print("Non-JSON authentication response")
         return 1
     print(json.dumps(redact(resp), indent=2))
     if status == 200 or status == 201:
@@ -242,7 +238,7 @@ def cmd_hosts(args):
     try:
         print(json.dumps(redact(json.loads(raw)), indent=2))
     except ValueError:
-        print(raw[:500])
+        print("Non-JSON host response")
     return 0 if status == 200 else 1
 
 
@@ -364,6 +360,7 @@ class UdpLogger(asyncio.DatagramProtocol):
         self.watchdog_task = None
         self.capture_proc = None
         self._capture_restart = False
+        self.video_sent = 0
         self.res_applied = False     # we changed the desktop mode and owe a restore
         self.res_requested = NO_CONFIG  # (w, h), None = keep, or none yet
         # NAT traversal (see _stun_loop / add_candidate)
@@ -409,10 +406,9 @@ class UdpLogger(asyncio.DatagramProtocol):
                         self.public_ready.set()
                         break
             except OSError as e:
-                print(f"STUN: {e}")
+                diag.failure("network.error", e)
             if not got and not warned:
-                print("STUN: no answer from", stun.SERVER[0], "- clients outside this LAN "
-                      "won't find us until it answers")
+                diag.emit("network.unavailable", "WARNING")
                 warned = True
             await asyncio.sleep(25 if got else 10)
 
@@ -431,7 +427,6 @@ class UdpLogger(asyncio.DatagramProtocol):
         addr = (ip, port)
         # The client can echo an endpoint we advertised in a sync message.
         if addr in ATTEMPT.get("sent", ()):
-            print(f"ICE: ignoring echo of our own endpoint {ip}:{port}")
             return
         if addr not in self.punch_tasks:
             self.punch_tasks[addr] = asyncio.get_running_loop().create_task(self._punch(addr))
@@ -455,8 +450,7 @@ class UdpLogger(asyncio.DatagramProtocol):
             # A reply alone doesn't mean the controlling peer nominated a path.
             # Keep the mapping active at a lower rate until it checks back.
             await asyncio.sleep(1.0 if addr in self.verified else (0.05 if n < 20 else 0.25))
-        print(f"ICE: {addr[0]}:{addr[1]} "
-              f"{'answered' if addr in self.verified else 'never answered'} ({n} checks)")
+        diag.emit("network.candidate", "DEBUG", count=n, replies=int(addr in self.verified))
 
     def reset_session(self):
         """Drop the session so the next datagram rebuilds it from the new attempt's creds.
@@ -500,7 +494,10 @@ class UdpLogger(asyncio.DatagramProtocol):
         self.capture_proc = None
         self._capture_restart = False
         self.res_requested = NO_CONFIG  # next client states its own; res_applied stays
-        print("   session reset for new attempt")
+        self.video_sent = 0
+        self.input_seen.clear()
+        self._audio_last = None
+        self.audio_max_gap = 0
 
     def _ensure_session(self, addr):
         """Build the BUD session on first datagram and start the feedback timer.
@@ -517,7 +514,6 @@ class UdpLogger(asyncio.DatagramProtocol):
             return
         tx = ATTEMPT["local" if TX_KEY == "answer" else "remote"]["aes256"]
         self.session = bud.Session(tx_aes256=tx, rx_aes256=ATTEMPT["local"]["aes256"])
-        print(f"  (tx key = {TX_KEY})")
         if VIDEO_FRAME is not None or CAPTURE_CMD:
             self.video_task = asyncio.get_running_loop().create_task(self._video_loop())
         if AUDIO_CMD:
@@ -529,8 +525,7 @@ class UdpLogger(asyncio.DatagramProtocol):
         self.feedback_task = asyncio.get_running_loop().create_task(self._feedback_loop())
         if self.watchdog_task is None:
             self.watchdog_task = asyncio.get_running_loop().create_task(self._watchdog())
-        print(f"BUD session up with {addr[0]}:{addr[1]}; feedback every "
-              f"{FEEDBACK_INTERVAL * 1000:.0f} ms")
+        diag.emit("session.connected")
 
     async def _feedback_loop(self):
         """Emit the type-0x08 ack packet on a timer, as bud_thread does."""
@@ -545,7 +540,7 @@ class UdpLogger(asyncio.DatagramProtocol):
                     self.session.encrypt(self.acks.feedback_packet(), channel=0), self.peer)
                 self._retransmit_due(time.monotonic())
             except Exception as e:  # keep the probe alive; we want the log
-                print("feedback send failed:", e)
+                diag.failure("network.error", e)
                 return
 
     def _release_acked(self, now):
@@ -673,28 +668,8 @@ class UdpLogger(asyncio.DatagramProtocol):
         hdr = video.build_raw_header(self._timestamp(frame_no), w, h,
                                      VIDEO_KIND if key else VIDEO_KIND_P, flags)
         payload = hdr + frame
-        n = self._send_message(video.PRIMARY_CHANNEL, payload)
-        if frame_no % max(1, VIDEO_FPS) == 0:
-            pend = sum(len(v) for v in self.unacked.values())
-            print(f">> video frame {frame_no} ({len(payload)} B, {n} fragments, "
-                  f"retx={self.retx_total}, unacked={pend}, dropped={self.dropped}, "
-                  f"{'IDR' if key else 'P'})")
-            rtt = (f"{self.rtt_ms:.1f}ms (n={self.rtt_samples}, "
-                   f"{self.rtt_min:.1f}..{self.rtt_max:.1f})"
-                   if self.rtt_ms is not None else "unmeasured")
-            print(f"   rtt={rtt} rto={self._rto_ms(0):.0f}ms "
-                  f"late={self.late} acks: 0x02={self.imm_acks} 0x08={self.timer_acks} "
-                  f"regressions={self.acks.regressions}")
-            if self.input_seen:
-                x0, x1, y0, y1 = self.motion_extent
-                extent = f" motion x {x0}..{x1} y {y0}..{y1}" if x1 >= x0 else ""
-                print(f"   input: {self.input_seen}{extent}")
-            if self.enc_ms is not None:
-                print(f"   encode={self.enc_ms:.1f}ms (smoothed) interval="
-                      f"{self.frame_interval_ms:.1f}ms msg_acks_sent={self.msg_acks_sent} "
-                      f"audio_packets={self.audio_packets} audio_late={self.audio_late} "
-                      f"audio_max_gap={self.audio_max_gap:.0f}ms cpu_idle={self._cpu_idle()}")
-                self.audio_max_gap = 0.0
+        self._send_message(video.PRIMARY_CHANNEL, payload)
+        self.video_sent += 1
         return True
 
     def _cpu_idle(self):
@@ -750,10 +725,9 @@ class UdpLogger(asyncio.DatagramProtocol):
             # first frame after encode init -- so a capture restarted at a new
             # resolution is announced the same way as the first one.
             try:
-                n = self._send_message(app.CONTROL_CHANNEL, app.stream_init(0, 0))
-                print(f">> control 0x1D stream_init ({n} fragment(s))")
+                self._send_message(app.CONTROL_CHANNEL, app.stream_init(0, 0))
             except Exception as e:
-                print("stream_init failed:", e)
+                diag.failure("network.error", e)
                 return
             if not CAPTURE_CMD:
                 await self._replay_static()
@@ -761,17 +735,16 @@ class UdpLogger(asyncio.DatagramProtocol):
             try:
                 await self._stream_capture(command, startup_timeout=6 if fallback else None)
             except OSError as exc:
-                print(f"capture failed: {exc}")
+                diag.failure("capture.failed", exc)
             if self.session is None:
                 return
             if self._capture_restart:
                 self._capture_restart = False
-                print(">> capture restarting (desktop resolution changed)")
             elif fallback:
                 command, fallback = fallback, None
-                print(">> capture failed; trying fallback")
+                diag.emit("capture.fallback", "WARNING")
             else:
-                print(">> no remaining capture methods")
+                diag.emit("capture.failed", "ERROR")
                 return
 
     async def _audio_loop(self):
@@ -783,13 +756,14 @@ class UdpLogger(asyncio.DatagramProtocol):
         """
         await asyncio.sleep(0.2)  # same settling delay as video
         proc = await asyncio.create_subprocess_exec(
-            *AUDIO_CMD, stdout=asyncio.subprocess.PIPE, stderr=None)
-        print(">> audio started:", " ".join(AUDIO_CMD))
+            *AUDIO_CMD, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if diag.recorder else None)
+        diag.watch_child(proc, "audio")
+        diag.emit("audio.start")
         try:
             while True:
                 (size,) = struct.unpack("<I", await proc.stdout.readexactly(4))
                 if size > 1 << 20:
-                    print("audio: implausible packet size", size)
+                    diag.emit("audio.failed", "ERROR")
                     return
                 packet = await proc.stdout.readexactly(size)
                 # Gaps between packets as WE see them: a capture that is fine (no
@@ -807,9 +781,9 @@ class UdpLogger(asyncio.DatagramProtocol):
                 self._send_message(paudio.CHANNEL, paudio.build_message(packet))
                 self.audio_packets += 1
         except asyncio.IncompleteReadError:
-            print("audio ended")
+            diag.emit("audio.failed", "ERROR")
         except Exception as e:
-            print("audio capture/send failed:", e)
+            diag.failure("audio.failed", e)
         finally:
             if proc.returncode is None:
                 proc.terminate()
@@ -838,7 +812,7 @@ class UdpLogger(asyncio.DatagramProtocol):
                 self._send_frame(frame_no, VIDEO_FRAME)
                 frame_no += 1
             except Exception as e:
-                print("video send failed:", e)
+                diag.failure("network.error", e)
                 return
 
     async def _stream_capture(self, command, startup_timeout=None):
@@ -852,9 +826,12 @@ class UdpLogger(asyncio.DatagramProtocol):
         forwarded to the client in a 0x22 so its HUD can show it.
         """
         proc = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.PIPE, stderr=None)
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if diag.recorder else None)
         self.capture_proc = proc
-        print(">> capture started:", " ".join(command))
+        diag.watch_child(proc, "capture")
+        diag.active_capture = (command[command.index("--source")+1]
+                               if "--source" in command[:-1] else "custom")
+        diag.emit("capture.start", capture=diag.active_capture)
         frame_no = 0
         last_frame_at = None
         try:
@@ -863,15 +840,10 @@ class UdpLogger(asyncio.DatagramProtocol):
                 hdr = await asyncio.wait_for(proc.stdout.readexactly(12), timeout)
                 size, cap_w, cap_h, enc_us = struct.unpack("<IHHI", hdr)
                 if size > 8 << 20:
-                    print("capture: implausible frame size", size)
+                    diag.emit("capture.failed", "ERROR")
                     return
                 if cap_w and cap_h and (cap_w, cap_h) != (self.cap_size or ()):
-                    if self.cap_size:
-                        print(f">> capture size changed "
-                              f"{self.cap_size[0]}x{self.cap_size[1]} -> "
-                              f"{cap_w}x{cap_h}; the header follows it per frame")
-                    else:
-                        print(f">> capture reports {cap_w}x{cap_h}")
+                    diag.emit("capture.ready", width=cap_w, height=cap_h)
                     self.cap_size = (cap_w, cap_h)
                     # The client reports absolute motion in the size we advertise in
                     # the frame header, so the injector's scaling has to follow it.
@@ -887,21 +859,24 @@ class UdpLogger(asyncio.DatagramProtocol):
                     self._send_frame_stats(enc_us / 1000.0 if enc_us else None, interval)
                 frame_no += 1
         except asyncio.TimeoutError:
-            print("capture: timed out waiting for first frame")
+            diag.emit("capture.failed", "ERROR", seconds=timeout)
         except asyncio.IncompleteReadError:
-            print("capture ended")
+            if not self._capture_restart:
+                diag.emit("capture.failed", "WARNING")
         except Exception as e:
-            print("capture/send failed:", e)
+            diag.failure("capture.failed", e)
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
             try:
-                await asyncio.wait_for(proc.communicate(), 3)
+                await asyncio.wait_for(proc.stdout.read(), 3)
+                await proc.wait()
             except asyncio.TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
-                await proc.communicate()
+                await proc.stdout.read()
+                await proc.wait()
 
     def _handle_app_message(self, payload):
         """Route a reassembled app message. Input goes to the uinput child."""
@@ -914,13 +889,6 @@ class UdpLogger(asyncio.DatagramProtocol):
         if ev is None:
             return  # control message; logged by the caller
         self.input_seen[ev["kind"]] = self.input_seen.get(ev["kind"], 0) + 1
-        if not ev["confirmed"]:
-            # A layout we inferred rather than measured. Print it once per type so a
-            # wrong guess is visible in the log instead of silently mis-injecting.
-            if ev["kind"] not in self.input_inferred:
-                self.input_inferred.add(ev["kind"])
-                print(f"   !! {ev['kind']} (INFERRED layout) fields={ev['raw']} "
-                      f"decoded={({k: v for k, v in ev.items() if k not in ('raw', 'kind', 'type', 'confirmed')})}")
         if self.inject is None:
             return
         line = None
@@ -951,22 +919,18 @@ class UdpLogger(asyncio.DatagramProtocol):
         try:
             cfg = json.loads(body.rstrip(b"\0").decode())
         except ValueError as e:
-            print(f"   0x0b config not JSON ({e}): {body[:80]!r}")
             return
         w, h = int(cfg.get("resolutionX") or 0), int(cfg.get("resolutionY") or 0)
         if not (w and h) and cfg.get("resolutions"):
             first = cfg["resolutions"][0]
             w, h = int(first.get("width") or 0), int(first.get("height") or 0)
         fps = int(cfg.get("refreshRate") or 60)
-        print(f"<< client config: resolution {w}x{h} @ {fps} "
-              f"(raw {json.dumps({k: cfg.get(k) for k in ('resolutionX', 'resolutionY', 'refreshRate', 'resolutions')})})")
         keep = not (w and h) or 0xFFFF in (w, h)
         want = None if keep else (w, h)
         if want == self.res_requested:
             return
         self.res_requested = want
         if RESOLUTION_CMD is None:
-            print("   (no --resolution-cmd: request logged, desktop left alone)")
             return
         if keep:
             if self.res_applied:
@@ -986,11 +950,9 @@ class UdpLogger(asyncio.DatagramProtocol):
     async def _set_resolution(self, w, h, fps):
         res = await self._run_display_cmd("set", f"{w}x{h}", "--fps", str(fps))
         if not res.get("ok"):
-            print(f"!! resolution {w}x{h} not applied: {res.get('error')}")
+            diag.emit("display.failed", "WARNING")
             return
         self.res_applied = True
-        print(f">> desktop resolution: asked {w}x{h}, set {res['mode']}"
-              f"{'' if res.get('changed') else ' (already current)'}")
         if res.get("changed"):
             await asyncio.sleep(0.5)  # let the compositor settle before re-capturing
             self._restart_capture()
@@ -998,11 +960,10 @@ class UdpLogger(asyncio.DatagramProtocol):
     async def _restore_resolution(self):
         res = await self._run_display_cmd("restore")
         if not res.get("ok"):
-            print(f"!! resolution restore failed: {res.get('error')}")
+            diag.emit("display.failed", "WARNING")
             return
         self.res_applied = False
         if res.get("changed"):
-            print(f">> desktop resolution restored to {res['mode']}")
             self._restart_capture()
 
     async def _watchdog(self):
@@ -1018,7 +979,8 @@ class UdpLogger(asyncio.DatagramProtocol):
             silent = time.monotonic() - self.last_rx
             if silent < CLIENT_TIMEOUT:
                 continue
-            print(f"!! client silent for {silent:.1f} s: treating it as disconnected")
+            diag.emit("session.end", seconds=silent)
+            diag.offer_at = None
             self.reset_session()
             if self.res_applied and RESOLUTION_CMD is not None:
                 await self._restore_resolution()
@@ -1030,7 +992,8 @@ class UdpLogger(asyncio.DatagramProtocol):
         try:
             self.inject.stdin.write((json.dumps(line) + "\n").encode())
         except Exception as e:
-            print(f"   inject write failed: {e}")
+            diag.failure("input.failed", e)
+            diag.active_input = "failed"
             self.inject = None
 
     def _note_motion(self, x, y):
@@ -1050,30 +1013,29 @@ class UdpLogger(asyncio.DatagramProtocol):
             return
         try:
             proc = await asyncio.create_subprocess_exec(
-                *INJECT_CMD, stdin=asyncio.subprocess.PIPE, stderr=None)
+                *INJECT_CMD, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE if diag.recorder else None)
+            diag.watch_child(proc, "input")
             if self.session is not session:
                 proc.stdin.close()
                 return
             self.inject = proc
-            print(">> inject started:", " ".join(INJECT_CMD))
             # The capture may already have reported its size; the injector starts
             # with a guess, so hand it the real one rather than waiting for a change.
             if self.cap_size:
                 self._inject_send({"t": "space",
                                    "w": self.cap_size[0], "h": self.cap_size[1]})
         except Exception as e:
-            print(f"!! inject failed to start ({e}); input will be logged only")
+            diag.failure("input.failed", e)
+            diag.active_input = "failed"
             self.inject = None
 
     def _handle_bud(self, data, addr):
         self._ensure_session(addr)
         if self.session is None:
-            print(f"BUD << {len(data)} B but no attempt creds yet, ignored")
             return
         try:
             pt = self.session.decrypt(data)
         except Exception as e:
-            print(f"BUD << decrypt failed ({e}); wrong key/direction?")
             return
         self.last_rx = time.monotonic()
         msg_type, channel = pt[1], pt[2]
@@ -1082,22 +1044,16 @@ class UdpLogger(asyncio.DatagramProtocol):
             # Both ack forms carry the same 19-slot vector: 0x08 on a timer, 0x02
             # immediately for a specific channel/seq. Honouring 0x02 is what lets the
             # send window drain promptly -- a real client sends thousands of them.
-            peer_acks = self.acks.apply_feedback(pt)
+            self.acks.apply_feedback(pt)
             self._release_acked(time.monotonic())
             if msg_type == feedback.TYPE_MESSAGE_ACK:
                 self.imm_acks += 1
-                if self.imm_acks <= 3 or self.imm_acks % 2000 == 0:
-                    print(f"BUD << 0x02 immediate ack #{self.imm_acks} "
-                          f"(ch={channel} seq={seq}), peer acked {peer_acks[:4]}..., "
-                          f"regressions={self.acks.regressions}")
             else:
                 self.timer_acks += 1
             return
         if msg_type in (reliable.FLAG_LAST, reliable.FLAG_MORE):
             self.acks.note_received(channel, seq)
             done = self.reassembler.feed(pt)
-            kind = "last" if msg_type == reliable.FLAG_LAST else "more"
-            print(f"BUD << reliable ch={channel} seq={seq} ({kind}) pt={len(pt)}")
             if done:
                 # Immediate 0x02 naming this fragment, as the DLL's receive path does on
                 # message completion. It is the client's only RTT sample source; without
@@ -1107,22 +1063,13 @@ class UdpLogger(asyncio.DatagramProtocol):
                     channel=0), self.peer)
                 self.msg_acks_sent += 1
                 ch, dseq, payload = done
-                if DEBUG_LOGS:
-                    print(f"   -> message complete ch={ch} seq={dseq} len={len(payload)}: "
-                          f"{payload[:48].hex()}")
                 self._handle_app_message(payload)
-        else:
-            print(f"BUD << type={msg_type:#04x} ch={channel} seq={seq} pt={len(pt)}")
 
     def datagram_received(self, data, addr):
-        if DEBUG_LOGS:
-            with open(UDP_LOG, "a") as f:
-                f.write(f"{addr[0]}:{addr[1]} {data.hex()}\n")
         if bud.is_bud(data):
             self._handle_bud(data, addr)
             return
         if not stun.is_stun(data):
-            print(f"UDP << {addr[0]}:{addr[1]} non-STUN len={len(data)} {data[:48].hex()}")
             return
         mtype, txid, attrs = stun.parse(data)
         if mtype == stun.BINDING_SUCCESS and txid in self._stun_tx:  # the STUN server
@@ -1133,18 +1080,14 @@ class UdpLogger(asyncio.DatagramProtocol):
                 return
             del self._stun_tx[txid]
             if mapped not in self.public_endpoints():
-                print(f"STUN: public address {mapped[0]}:{mapped[1]} "
-                      f"(local port {self.transport.get_extra_info('sockname')[1]})")
+                diag.emit("network.mapping", "DEBUG")
             self.public[addr] = (mapped, time.monotonic())
             return
         if not ATTEMPT:
-            print(f"STUN << {addr} type={mtype:#06x} (no attempt yet, ignored)")
             return
         local, remote = ATTEMPT["local"], ATTEMPT["remote"]
         if mtype == stun.BINDING_REQUEST:
             ok = stun.check_integrity(data, local["ice_pwd"])
-            nominated = stun.USE_CANDIDATE in attrs
-            print(f"STUN << check from {addr[0]}:{addr[1]} integrity={ok} use_candidate={nominated}")
             if not ok:
                 return
             self.verified.add(addr)  # it reached us: the path is open, stop punching
@@ -1154,19 +1097,14 @@ class UdpLogger(asyncio.DatagramProtocol):
                 _, req = stun.binding_request(local["ice_ufrag"], remote["ice_ufrag"],
                                               remote["ice_pwd"], ATTEMPT["tie"])
                 self.transport.sendto(req, addr)
-                print(f"STUN >> success + triggered check to {addr[0]}:{addr[1]}")
         elif mtype == stun.BINDING_SUCCESS:
             ok = stun.check_integrity(data, remote["ice_pwd"])
             if ok and ATTEMPT["checks"].get(txid) == addr:
                 del ATTEMPT["checks"][txid]
                 self.verified.add(addr)
                 mapped = stun.mapped_address(attrs, txid)
-                print(f"ICE: peer sees host as {mapped}")
                 if mapped:
                     asyncio.create_task(report_peer_mapping(ATTEMPT["id"], mapped))
-            print(f"STUN << success from {addr[0]}:{addr[1]} integrity={ok}")
-        else:
-            print(f"STUN << {addr} type={mtype:#06x}")
 
 
 async def report_peer_mapping(attempt, mapped):
@@ -1190,7 +1128,6 @@ async def report_peer_mapping(attempt, mapped):
     try:
         await ATTEMPT["ws"].send(json.dumps(envelope(
             "candex", ATTEMPT["peer"], {"attempt_id": attempt}, cand)))
-        print(">> candex (peer observed)", cand)
     except websockets.exceptions.ConnectionClosed:
         pass
 
@@ -1199,26 +1136,23 @@ async def handle_offer(ws, msg, args):
     p = msg["payload"]
     attempt, peer = p["attempt_id"], p["from"]
     owner = p.get("is_owner") in (True, 1)
-    if INJECT_CMD and not owner:
-        print("input: view only; offer does not identify the host account as owner")
-    print(f"offer from {p['user']['name']} mode={p['data'].get('mode')} -> answering")
     creds = bud_creds()
     ATTEMPT.update(id=attempt, local=creds, remote=p["data"]["creds"],
                    ws=ws, peer=peer, owner=owner, checks={}, sent=set(),
                    tie=secrets.token_bytes(8))
     if UDP is not None:
         UDP.reset_session()  # new attempt => new keys; discard the old session
-    if DEBUG_LOGS:  # keep both sides' creds next to the packets they protect
-        with open(UDP_LOG, "a") as f:
-            f.write("# offer_creds " + json.dumps(p["data"]["creds"]) + "\n")
-            f.write("# answer_creds " + json.dumps(creds) + "\n")
+    diag.offer()
+    if INJECT_CMD and owner:
+        diag.active_input = "starting"
+    else:
+        diag.emit("input.disabled", "WARNING" if INJECT_CMD else "INFO")
     await ws.send(json.dumps(envelope("answer", peer,
                                       {"attempt_id": attempt, "approved": True},
                                       {"creds": creds})))
     cand = {"ip": lan_ip(), "port": args.port, "lan": True, "from_stun": False, "sync": False}
     ATTEMPT["sent"].add((cand["ip"], args.port))
     await ws.send(json.dumps(envelope("candex", peer, {"attempt_id": attempt}, cand)))
-    print(">> answer + candex", cand)
     if UDP is None:
         return
     # The public (STUN-reflexive) address, for a client on another network -- what the
@@ -1243,7 +1177,6 @@ async def handle_offer(ws, msg, args):
         pub = {"ip": endpoint[0], "port": endpoint[1],
                "lan": False, "from_stun": True, "sync": False}
         await ws.send(json.dumps(envelope("candex", peer, {"attempt_id": attempt}, pub)))
-        print(">> candex (public)", pub)
     for pending in PENDING_CANDS.pop(attempt, []):
         await handle_candex(pending)
 
@@ -1267,7 +1200,7 @@ async def handle_candex(msg):
             sync = dict(ip=ip, port=int(port), lan=False, from_stun=False, sync=True)
             await ATTEMPT["ws"].send(json.dumps(envelope(
                 "candex", ATTEMPT["peer"], {"attempt_id": attempt}, sync)))
-            print(">> synchronized", sync)
+            diag.emit("network.sync", "DEBUG")
     else:
         PENDING_CANDS.setdefault(attempt, []).append(msg)
         while len(PENDING_CANDS) > 8:
@@ -1286,23 +1219,18 @@ async def ws_session(args):
         print("no session id in", SESSION)
         return SESSION_INVALID
     url = f"{WS}/?session_id={sid}&role=host&version=1&build={BUILD}&sdk_version={SDK_VERSION}"
-    if DEBUG_LOGS:
-        for path in (RAW_LOG, UDP_LOG):
-            if not os.path.exists(path):
-                save_private(path, "")
     if args.answer and UDP is None:  # a reconnect keeps the socket it already has
         loop = asyncio.get_running_loop()
         await loop.create_datagram_endpoint(UdpLogger, local_addr=("0.0.0.0", args.port))
-        print("UDP listening on", args.port)
-    print("connecting", url.replace(sid, "<sid>"))
+        diag.emit("signal.connecting")
     CLOSE_REASON = None
     try:
         async with websockets.connect(url, additional_headers=headers(args.platform, sid),
                                       ssl=ssl.create_default_context(), open_timeout=10) as ws:
             update = conn_update(args)
             await ws.send(json.dumps(update))
-            print(">> conn_update", json.dumps(update["payload"]).replace(device_id(), "<dev>"))
-            print("connected; listening", f"{args.seconds} s" if args.seconds else "until stopped")
+            diag.online = True
+            diag.emit("signal.ready")
             try:
                 timer = contextlib.nullcontext()
                 if args.seconds:
@@ -1313,16 +1241,10 @@ async def ws_session(args):
                         timer = timeout(args.seconds)
                 async with timer:
                     async for msg in ws:
-                        if DEBUG_LOGS:
-                            with open(RAW_LOG, "a") as f:  # unredacted; 600 via save_private
-                                f.write(msg if isinstance(msg, str) else msg.hex())
-                                f.write("\n")
                         try:
                             parsed = json.loads(msg)
                         except ValueError:
-                            print("<< (raw)", msg[:300])
                             continue
-                        print("<<", parsed.get("action"), json.dumps(redact(parsed.get("payload")))[:400])
                         if parsed.get("action") == "close":
                             CLOSE_REASON = (parsed.get("payload") or {}).get("reason")
                         if args.answer and parsed.get("action") == "offer_relay":
@@ -1332,13 +1254,13 @@ async def ws_session(args):
             except asyncio.TimeoutError:
                 pass
             finally:
+                diag.online = False
                 # Never leave the desktop at a client's resolution after we exit.
                 if UDP is not None and UDP.res_applied and RESOLUTION_CMD is not None:
                     UDP.reset_session()
                     await UDP._restore_resolution()
-            print("done, close code", ws.close_code, "reason", CLOSE_REASON)
     except websockets.InvalidStatus as e:
-        print("upgrade rejected: HTTP", e.response.status_code, e.response.body[:300])
+        diag.emit("signal.rejected", "ERROR", status=e.response.status_code)
         return SESSION_INVALID if e.response.status_code in (401, 403) else 1
     if CLOSE_REASON in SESSION_REASONS:
         return SESSION_INVALID

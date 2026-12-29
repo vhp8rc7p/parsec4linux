@@ -54,6 +54,50 @@ Other choices are `--source pipewire`, `--input-backend uinput` and `--no-input`
 For X11 install `gstreamer1.0-x`, `x11-xserver-utils`, `libx11-6` and `libxtst6`.
 For Wayland install the desktop's ScreenCast portal backend and `gstreamer1.0-pipewire`.
 
+## Diagnosing a running host
+
+Run these commands as the same Linux user that started the host. They work
+without a Parsec login or an active connection.
+
+```sh
+./p4l status                 # current heartbeat and stream counters
+./p4l status --json
+./p4l diagnose               # current alerts, recent failures and recoveries
+./p4l logs --follow          # last 60 events, then follow new events
+./p4l logs --level error     # minimum severity
+./p4l logs --session abc123def456 --json -n 20
+./p4l export-logs            # create a local ZIP in this directory
+./p4l export-logs -o /tmp/parsec-report.zip
+```
+
+The host writes UTC JSON lines and an atomic status snapshot under
+`$XDG_STATE_HOME/parsec4linux` (normally `~/.local/state/parsec4linux`).
+By default it retains one 5 MiB log and four backups. For a troubleshooting
+run use `./p4l start --log-level debug --log-size-mb 10 --log-backups 3`.
+The levels are DEBUG, INFO, WARNING and ERROR. `--debug-logs` now selects
+safe debug events. It no longer records packets or keys. Each incoming offer
+gets a random local session ID. Old raw logs are sensitive and remain outside
+the export. Review reports before sharing. They include timestamps, desktop
+type, video dimensions, aggregate activity counts and performance measurements.
+
+Status updates once per second. The history records samples every five seconds
+at INFO or every second at DEBUG. A snapshot older than ten seconds is stale.
+`status` and `diagnose` return 1 for absent, stale, stopped or alerted hosts.
+Recent history also includes previous sessions. A diagnostic ZIP contains
+`events.jsonl`, `status.json` and `summary.txt`. It never uploads anything.
+
+- If `video.stalled` fires, video has been pending for at least three seconds
+  without an advancing acknowledgment. `next_needed` identifies the first
+  unacknowledged fragment. Check whether audio and input still advance.
+- `capture.stalled` means no new frames for five seconds. Check the desktop
+  sharing dialog. An idle damage-driven source can also trigger this warning.
+- `input_events` counts received events. A quiet mouse alone is not a failure.
+  The monitor checks helper startup, exit and queue backlog. It cannot verify
+  that an application accepted a click or that the client rendered a frame.
+- `fps` counts frames sent. `retry_pct` is the share of reliable sends that
+  were retransmissions, an indicator of link trouble rather than measured
+  packet loss. `cpu_pct` is system-wide and `rss_mb` covers the host process.
+
 ## What works
 
 - kessel REST auth and WebSocket signaling; the host appears in the client's computer list
